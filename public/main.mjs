@@ -57,7 +57,7 @@ const state = {
   equipment: null,
 };
 
-const APP_VERSION = "2026-11-27-tydlig-livevy-gym";
+const APP_VERSION = "2026-11-27-vadmaskin-reserv";
 
 /** Exactly one live timer (rest or timed hold) at a time. */
 const timers = createTimerHub();
@@ -941,6 +941,64 @@ function liveMeta(session, step) {
   ]);
 }
 
+/**
+ * Reserve variant (e.g. the seated calf machine is taken: dumbbell on the knee).
+ * Swaps this and every later step of the same reserve group in the pass
+ * snapshot. The swapped steps log under their own exercise name, so their
+ * load history (progression anchor) never mixes with the main variant.
+ */
+function reserveSwap(fromIndex, toReserve) {
+  const session = state.active;
+  const steps = session.planSnapshot.steps;
+  const first = steps[fromIndex];
+  const group = toReserve ? first?.reserve?.group : first?.reserveOf?.group;
+  if (!group) return null;
+  const next = steps.map((step, i) => {
+    if (i < fromIndex) return step;
+    if (toReserve && step.reserve?.group === group) {
+      const { reserve, ...main } = step;
+      return {
+        ...main,
+        exercise: reserve.exercise,
+        equipment: reserve.equipment,
+        load: reserve.load ? { ...reserve.load } : null,
+        notes: reserve.notes || main.notes,
+        alternative: null,
+        description: "",
+        loadGroup: `${reserve.exercise}@${main.location}`,
+        reserveOf: { group, step },
+      };
+    }
+    if (!toReserve && step.reserveOf?.group === group) return step.reserveOf.step;
+    return step;
+  });
+  const drafts = { ...session.drafts };
+  for (let i = fromIndex; i < steps.length; i += 1) if (next[i] !== steps[i]) delete drafts[steps[i].id];
+  return { ...session, drafts, planSnapshot: { ...session.planSnapshot, steps: next } };
+}
+
+async function toggleReserve(fromIndex, toReserve) {
+  if (!state.active || state.saving) return;
+  const candidate = reserveSwap(fromIndex, toReserve);
+  if (!candidate) return;
+  try {
+    await saveSession(candidate);
+  } catch {
+    state.persistError = "Kunde inte byta variant. Passet är oförändrat.";
+  }
+  render();
+}
+
+function reserveButton(step, index) {
+  if (step?.reserve) {
+    return el("button", { class: "ghost reserve-btn", type: "button", "data-testid": "use-reserve", onclick: () => toggleReserve(index, true) }, [`Upptagen? Kör reserv: ${step.reserve.exercise.replace(/ – (vänster|höger)$/, "")}`]);
+  }
+  if (step?.reserveOf) {
+    return el("button", { class: "ghost reserve-btn", type: "button", "data-testid": "undo-reserve", onclick: () => toggleReserve(index, false) }, [`Tillbaka till ${step.reserveOf.step.exercise.replace(/ – (vänster|höger)$/, "")}`]);
+  }
+  return null;
+}
+
 function renderSession() {
   const session = state.active;
   if (session.phase === "rest") return renderRest();
@@ -966,6 +1024,9 @@ function renderSession() {
   }
   card.append(el("button", { class: "klar live-klar", type: "button", "data-testid": "klar", onclick: () => openDialog() }, ["KLAR"]));
   if (description) card.append(text("p", description, { class: "live-desc", "data-testid": "exercise-description" }));
+  if (step.reserveOf) card.append(text("p", "Reserv – egen vikt, maskinens kilo gäller inte.", { class: "small reserve-note", "data-testid": "reserve-active" }));
+  const reserve = reserveButton(step, session.stepIndex);
+  if (reserve) card.append(reserve);
   card.append(planNotes(step));
   if (kind) {
     const hint = kind === "overtime"
@@ -1379,6 +1440,7 @@ function renderRest() {
       dose.sub ? text("p", dose.sub, { class: "small" }) : null,
       description ? text("p", description, { class: "live-desc", "data-testid": "next-description" }) : null,
       nextStep.alternative ? text("p", `Alternativ: ${nextStep.alternative}`, { class: "small", "data-testid": "step-alternative" }) : null,
+      reserveButton(nextStep, session.stepIndex + 1),
     ]),
     moreActions([
       el("button", { class: "ghost end-early", type: "button", "data-testid": "end-early", onclick: openEndEarlyDialog }, ["Avsluta passet nu (tidsnöd)"]),

@@ -134,6 +134,25 @@ function sanitizeStep(step, index, errors) {
   if (step.description != null && step.description !== "") {
     description = (stringField(step.description, path + ".description", errors) || "").slice(0, 400);
   }
+  let reserve = null;
+  if (step.reserve != null) {
+    const rp = path + ".reserve";
+    if (!isPlainObject(step.reserve)) {
+      fail(errors, rp, "ogiltig reserv");
+    } else {
+      const r = step.reserve;
+      const group = stringField(r.group, rp + ".group", errors);
+      const rExercise = stringField(r.exercise, rp + ".exercise", errors);
+      const rEquipment = EQUIPMENT.has(r.equipment) ? r.equipment : null;
+      if (!rEquipment) fail(errors, rp + ".equipment", "ogiltig utrustning");
+      const rLoad = sanitizeLoad(r.load, rp + ".load", errors);
+      if (rLoad && rLoad.value != null && rEquipment && !equipmentLoadOk(rEquipment, rLoad.value)) {
+        fail(errors, rp + ".load.value", "ogiltig vikt för utrustningen");
+      }
+      const rNotes = r.notes == null ? "" : stringField(r.notes, rp + ".notes", errors, { required: false }) || "";
+      reserve = { group: group || "", exercise: rExercise || "", equipment: rEquipment || "other", load: rLoad, notes: rNotes };
+    }
+  }
   let alternative = null;
   if (step.alternative != null && step.alternative !== "") {
     alternative = stringField(step.alternative, path + ".alternative", errors);
@@ -168,6 +187,7 @@ function sanitizeStep(step, index, errors) {
     restSeconds: restSeconds == null ? 0 : restSeconds,
     notes,
     ...(description ? { description } : {}),
+    ...(reserve ? { reserve } : {}),
     alternative,
     priority,
     supersetGroup,

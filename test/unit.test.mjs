@@ -362,7 +362,7 @@ test("backup and service worker exclude tokens", () => {
   assert.match(sw, /ALLOW/);
   assert.match(sw, /atlas-static-/);
   assert.match(sw, /startsWith\(CACHE_PREFIX\)/);
-  assert.match(sw, /CACHE_PREFIX\}v13/);
+  assert.match(sw, /CACHE_PREFIX\}v14/);
   assert.match(sw, /cache: "reload"/);
   assert.match(sw, /lib\/gym\.mjs/);
   for (const lib of ["timers", "live", "exercises"]) assert.match(sw, new RegExp(`"lib/${lib}\\.mjs"`));
@@ -1492,4 +1492,44 @@ test("old events without loadGroup still stay in their own variant", () => {
   assert.equal(homeItems.length, 1);
   assert.equal(homeItems[0].exercise, "Goblet-böj");
   assert.match(homeItems[0].text, /32 kg/);
+});
+
+// ---- Klar accepts what was actually lifted on lat and plate-loaded machines ----
+import { validateActualLoad as actualLoad } from "../public/lib/equipment.mjs";
+
+test("actual load: lat and machine log any real weight, plan stays strict", () => {
+  const lat = { equipment: "lat", load: { value: 66 } };
+  assert.deepEqual(actualLoad(lat, 73), { ok: true, weightKg: 73 });
+  assert.deepEqual(actualLoad(lat, 59), { ok: true, weightKg: 59 });
+  assert.equal(actualLoad(lat, -1).ok, false);
+  const machine = { equipment: "machine", load: { value: 17.5 } };
+  assert.deepEqual(actualLoad(machine, 21.25), { ok: true, weightKg: 21.25 });
+  assert.equal(actualLoad({ equipment: "dumbbell", load: { value: 17.5 } }, 18).ok, false, "dumbbell grid still applies");
+  const plan = demoPlan();
+  plan.sessions[1].steps[2].load.value = 73;
+  assert.equal(validatePlan(plan).ok, false, "a plan may still only prescribe 59/66 on lat");
+});
+
+test("plan schema keeps a validated reserve variant", () => {
+  const plan = demoPlan();
+  plan.sessions[0].steps[0].reserve = {
+    group: "vad-hantel",
+    exercise: "Sittande vadlyft, hantel – vänster",
+    equipment: "dumbbell",
+    load: { unit: "kg", mode: "total", value: 17.5 },
+    notes: "Reserv.",
+    junk: "dropped",
+  };
+  const checked = validatePlan(plan);
+  assert.equal(checked.ok, true);
+  assert.deepEqual(checked.plan.sessions[0].steps[0].reserve, {
+    group: "vad-hantel",
+    exercise: "Sittande vadlyft, hantel – vänster",
+    equipment: "dumbbell",
+    load: { unit: "kg", mode: "total", value: 17.5 },
+    notes: "Reserv.",
+  });
+  assert.equal("reserve" in checked.plan.sessions[0].steps[1], false);
+  plan.sessions[0].steps[0].reserve.load.value = 18;
+  assert.equal(validatePlan(plan).ok, false, "reserve load follows its own equipment rules");
 });

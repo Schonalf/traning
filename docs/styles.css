@@ -217,7 +217,7 @@ body[data-phase="ready"] .phase-banner { background: #b45309; }
 }
 .live-exercise { font-size: 2rem; line-height: 1.15; margin: 0.15rem 0 0.25rem; font-weight: 800; }
 .live-dose {
-  font-size: 2.9rem;
+  font-size: clamp(2rem, 9.5vw, 2.9rem);
   line-height: 1.05;
   font-weight: 900;
   margin: 0.2rem 0 0.1rem;
@@ -277,3 +277,7 @@ label.radio input { width: 1.3rem; height: 1.3rem; }
 .gym-toggle-card { margin: 0.6rem 0 0.8rem; }
 .gym-heading { font-weight: 700; margin: 0 0 0.2rem; }
 .gym-toggle { margin-top: 0.2rem; }
+
+.reserve-btn { width: 100%; font-size: 0.95rem; margin: 0.3rem 0; }
+.live-rest .reserve-btn { color: #fff; border-color: #4d7294; }
+.reserve-note { color: var(--warn); font-weight: 600; }

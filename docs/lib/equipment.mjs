@@ -31,10 +31,16 @@ export function validateActualLoad(step, weightKg) {
   if (weightKg == null || Number.isNaN(weightKg)) {
     return { ok: false, message: "Ange vikt. Okänd vikt blir inte noll." };
   }
-  if (!equipmentLoadOk(step.equipment, weightKg)) {
-    if (step.equipment === "lat") {
-      return { ok: false, message: "Känd lat-stack är bara 59 eller 66 kg. Annan vikt är okänd, inte ett mellansteg." };
+  // What was actually lifted is always saved as typed. The plan may only
+  // prescribe confirmed lat loads (59/66), but a real 73 kg set must log.
+  // Plate-loaded machines have no known step grid, so any sane value goes.
+  if (step.equipment === "lat" || step.equipment === "machine") {
+    if (typeof weightKg !== "number" || !Number.isFinite(weightKg) || weightKg < 0 || weightKg > 500) {
+      return { ok: false, message: "Ogiltig vikt." };
     }
+    return { ok: true, weightKg };
+  }
+  if (!equipmentLoadOk(step.equipment, weightKg)) {
     if (step.equipment === "dumbbell") {
       return { ok: false, message: "Hantlar över 10 kg endast i steg om 2,5 kg." };
     }

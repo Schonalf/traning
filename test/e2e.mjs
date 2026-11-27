@@ -28,7 +28,7 @@ try {
     args: ["--no-sandbox", "--disable-dev-shm-usage"],
   });
   try {
-    const runs = [runShellPaths, runHappy, runMobility, runOffline, runPersistAndFragment, runGithubGuard, runCursorGuards, runWakeFallback, runSignalSettings, runRealAlarmMedia, runAckPersistFailure, runEndMarker, runFetchPlanFeedback, runPreviewAndEarlyEnd, runGymToggle, runNextPass, runCountdown, runRirAndProgression, runTimerEnd, runGhostBeep];
+    const runs = [runShellPaths, runHappy, runMobility, runOffline, runPersistAndFragment, runGithubGuard, runCursorGuards, runWakeFallback, runSignalSettings, runRealAlarmMedia, runAckPersistFailure, runEndMarker, runFetchPlanFeedback, runPreviewAndEarlyEnd, runGymToggle, runNextPass, runCountdown, runRirAndProgression, runTimerEnd, runGhostBeep, runReserveAndLat];
     // ONLY=runGhostBeep npm run test:e2e runs one scenario.
     for (const run of runs) if (!process.env.ONLY || run.name === process.env.ONLY) await run(browser);
   } finally {
@@ -1094,3 +1094,68 @@ async function runGymToggle(browser) {
   await context.close();
 }
 
+
+async function runReserveAndLat(browser) {
+  const plan = demoPlan();
+  plan.demo = true;
+  const s1 = plan.sessions.find((x) => x.id === "styrka-1");
+  const reserveOf = (side) => ({
+    group: "vad-hantel",
+    exercise: `Sittande vadlyft, hantel, ett ben – ${side}`,
+    equipment: "dumbbell",
+    load: { unit: "kg", mode: "total", value: 17.5 },
+    notes: "Reserv när maskinen är upptagen.",
+  });
+  const machine = (id, side, sideKey) => ({
+    id, phase: "work", exercise: `Sittande vadpress, ett ben – ${side}`, equipment: "machine", location: "Gym", side: sideKey,
+    load: { unit: "kg", mode: "total", value: 17.5 }, reps: { min: 8, max: 12, target: 12 }, durationSeconds: 56, restSeconds: 1,
+    priority: 1, reserve: reserveOf(side),
+  });
+  const lat = {
+    id: "lat-73", phase: "work", exercise: "Latsdrag", equipment: "lat", location: "Gym", side: "both",
+    load: { unit: "kg", mode: "stack", value: 66 }, reps: { min: 5, max: 8, target: 8 }, restSeconds: 0, priority: 1,
+  };
+  s1.steps = [machine("m-l", "vänster", "left"), machine("m-r", "höger", "right"), lat];
+  const { context, page } = await newPage(browser, { audio: true });
+  await page.goto(`${base}/#plan=${encodeURIComponent(JSON.stringify(plan))}`);
+  await startSessionFromHome(page, "styrka-1", "full");
+  await page.getByTestId("step-view").waitFor();
+  assert((await page.getByTestId("exercise").innerText()) === "Sittande vadpress, ett ben – vänster", "machine is the default: " + (await page.locator("body").innerText()).slice(0, 400));
+  await page.getByTestId("use-reserve").click();
+  await page.waitForFunction(() => document.querySelector("[data-testid=exercise]")?.textContent.includes("hantel"));
+  await page.getByTestId("reserve-active").waitFor();
+  await page.screenshot({ path: `${shots}/reserve.png` });
+  await page.getByTestId("klar").click();
+  assert((await page.getByTestId("actual-weight").inputValue()) === "17,5", "reserve has its own load");
+  await page.getByTestId("confirm").click();
+  await page.getByTestId("rest-view").waitFor();
+  assert((await page.getByTestId("next-exercise").innerText()).includes("hantel"), "later sets of the group follow the reserve");
+  await page.getByTestId("step-view").waitFor({ timeout: 8000 });
+  // Back to the machine for the right side.
+  await page.getByTestId("undo-reserve").click();
+  await page.waitForFunction(() => document.querySelector("[data-testid=exercise]")?.textContent === "Sittande vadpress, ett ben – höger");
+  await page.getByTestId("klar").click();
+  await page.getByTestId("actual-weight").fill("21,25");
+  await page.getByTestId("confirm").click();
+  await page.waitForFunction(() => document.querySelector("[data-testid=exercise]")?.textContent === "Latsdrag", null, { timeout: 8000 });
+  await page.getByTestId("klar").click();
+  await page.getByTestId("actual-weight").fill("73");
+  await page.getByTestId("confirm").click();
+  await page.getByTestId("done-view").waitFor({ timeout: 8000 });
+  const events = await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        const request = indexedDB.open("atlas-training-guided");
+        request.onsuccess = () => {
+          const tx = request.result.transaction("events").objectStore("events").getAll();
+          tx.onsuccess = () => resolve(tx.result.filter((row) => row.type === "completion"));
+        };
+      })
+  );
+  const by = Object.fromEntries(events.map((e) => [e.stepId, e]));
+  assert(by["m-l"].prescribed.exercise === "Sittande vadlyft, hantel, ett ben – vänster" && by["m-l"].prescribed.equipment === "dumbbell", "reserve logged as reserve");
+  assert(by["m-l"].prescribed.loadGroup.startsWith("Sittande vadlyft, hantel"), "reserve has its own load group: " + by["m-l"].prescribed.loadGroup);
+  assert(by["m-r"].prescribed.exercise === "Sittande vadpress, ett ben – höger" && by["m-r"].actual.weightKg === 21.25, "machine logs any plate weight");
+  assert(by["lat-73"].actual.weightKg === 73 && by["lat-73"].prescribed.load.value === 66, "lat logs 73 while the plan still says 66");
+  await context.close();
+}
