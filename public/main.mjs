@@ -3,6 +3,7 @@ import { loadModeLabel, sideLabel } from "./lib/equipment.mjs";
 import { buildBackup } from "./lib/export.mjs";
 import { COUNTDOWN_MS, advancedAfterRest, buildActual, completionEvent, countdownLeft, newId, sessionCompletedEvent, skippedSession, stepStartTime, timerKind, workSecondsLeft } from "./lib/engine.mjs";
 import { fetchCompletedMarkers, formatPlanFetchError, formatPlanFetchOk, getContentJson, planPath, validateTarget } from "./lib/github.mjs";
+import { DEFAULT_GYM_ID, GYM_OPTIONS, adaptCatalog, adaptPlan, equipmentPath, gymLabel, gymShortLabel, normalizeGymId, validateEquipment } from "./lib/gym.mjs";
 import { progressionForSession, rirApplies } from "./lib/progression.mjs";
 import { localHistory, markerToHistory, mergeHistory, orderedSessions, shortDate, suggestNext } from "./lib/rotation.mjs";
 import { elapsedSeconds, formatClock, startRest, tickRest } from "./lib/rest.mjs";
@@ -52,9 +53,11 @@ const state = {
   syncing: false,
   remote: { markers: {}, fetchedAt: null, targetKey: "" },
   remoteStatus: "idle",
+  gym: DEFAULT_GYM_ID,
+  equipment: null,
 };
 
-const APP_VERSION = "2026-11-27-tydlig-livevy";
+const APP_VERSION = "2026-11-27-tydlig-livevy-gym";
 
 /** Exactly one live timer (rest or timed hold) at a time. */
 const timers = createTimerHub();
@@ -169,6 +172,13 @@ async function loadAll() {
   if (targetRow?.value) state.target = { ...state.target, ...targetRow.value };
   const signalRow = (settings || []).find((item) => item.id === "signal");
   state.signal = normalizeSignal(signalRow?.value);
+  const gymRow = (settings || []).find((item) => item.id === "gym");
+  state.gym = normalizeGymId(gymRow?.value);
+  const cachedEquipment = (plans || []).find((item) => item.id === "equipment");
+  if (cachedEquipment?.equipment) {
+    const checkedEq = validateEquipment(cachedEquipment.equipment);
+    if (checkedEq.ok) state.equipment = checkedEq.equipment;
+  }
   const remoteRow = (settings || []).find((item) => item.id === "remoteHistory");
   if (remoteRow?.value?.markers && remoteRow.value.targetKey === targetKey()) state.remote = remoteRow.value;
   state.active = state.sessions.find((item) => item.phase === "step" || item.phase === "rest") || null;
@@ -543,6 +553,52 @@ function currentSuggestion() {
   return suggestNext(state.plan, currentHistory(), { demo: Boolean(state.plan?.demo) });
 }
 
+function gymPlan() {
+  return adaptPlan(state.plan, state.gym, state.equipment);
+}
+
+function gymCatalog(catalog) {
+  return adaptCatalog(catalog, state.gym, state.equipment);
+}
+
+async function setGym(gymId) {
+  const next = normalizeGymId(gymId);
+  state.gym = next;
+  try {
+    await withDb(["settings"], "readwrite", async (stores) => stores.settings.put({ id: "gym", value: next }));
+  } catch {
+    state.persistError = "Gymvalet sparades inte lokalt, men gäller tills appen stängs.";
+  }
+  render();
+}
+
+function renderGymToggle() {
+  const locked = Boolean(state.active);
+  const buttons = GYM_OPTIONS.map((opt) =>
+    el("button", {
+      type: "button",
+      class: "ghost",
+      "data-testid": `gym-${opt.id}`,
+      "aria-pressed": state.gym === opt.id ? "true" : "false",
+      disabled: locked && state.gym !== opt.id,
+      onclick: () => {
+        if (locked) return;
+        setGym(opt.id);
+      },
+    }, [opt.label])
+  );
+  const note = locked
+    ? text("p", `Pågående pass är låst till ${gymLabel(state.active.planSnapshot?.location || state.gym)}. Byter du gym gäller det nästa pass.`, { class: "muted", "data-testid": "gym-locked-note" })
+    : text("p", state.equipment
+      ? "Övningarna byts efter vad som finns på valt gym. Vikter ärvs inte mellan varianter."
+      : "Hämta planen för att få rätt övningar per gym.", { class: "muted", "data-testid": "gym-hint" });
+  return el("section", { class: "card gym-toggle-card", "data-testid": "gym-toggle" }, [
+    text("p", "Gym", { class: "gym-heading" }),
+    el("div", { class: "mode-toggle gym-toggle", role: "group", "aria-label": "Gym" }, buttons),
+    note,
+  ]);
+}
+
 /** Read finished-session markers from the data repo (read-only) and cache them on the phone. */
 async function refreshRemoteHistory() {
   if (!state.token || !validateTarget(state.target).ok) return;
@@ -649,6 +705,7 @@ function renderHome() {
   const when = state.planMeta?.validatedAt ? new Date(state.planMeta.validatedAt).toLocaleString("sv-SE") : "inte hämtad";
   const suggestion = currentSuggestion();
   app.append(renderNextHero(suggestion));
+  app.append(renderGymToggle());
   app.append(
     el("section", { class: "card" }, [
       text("p", state.plan?.disclaimer || "", { class: "demo-flag", "data-testid": "disclaimer" }),
@@ -658,7 +715,9 @@ function renderHome() {
     ])
   );
   app.append(text("h3", suggestion.ok ? "Alla pass (nästa först)" : "Alla pass", { class: "list-heading" }));
-  for (const session of orderedSessions(state.plan, suggestion)) {
+  const adapted = gymPlan();
+  for (const session of orderedSessions(adapted, suggestion)) {
+    const raw = (state.plan.sessions || []).find((item) => item.id === session.id) || session;
     const isNext = suggestion.ok && suggestion.catalog.id === session.id;
     app.append(
       el("button", {
@@ -666,13 +725,13 @@ function renderHome() {
         type: "button",
         "data-testid": `start-${session.id}`,
         "data-next": isNext ? "true" : "false",
-        onclick: () => openPreview(session),
+        onclick: () => openPreview(raw),
       }, [
         el("strong", {}, [
           isNext ? text("span", "Nästa", { class: "next-badge", "data-testid": "next-badge" }) : null,
           session.title,
         ]),
-        text("div", `${session.location} · ${session.steps.length} steg · ${isNext ? "tryck för att se passet" : "inte på tur"}`, { class: "muted" }),
+        text("div", `${gymShortLabel(session.location)} · ${session.steps.length} steg · ${isNext ? "tryck för att se passet" : "inte på tur"}`, { class: "muted" }),
       ])
     );
   }
@@ -739,7 +798,7 @@ function previewNextLine(catalog) {
 }
 
 function renderPreview() {
-  const catalog = state.preview.catalog;
+  const catalog = gymCatalog(state.preview.catalog);
   const mode = previewMode(state.preview.mode);
   const estimates = sessionEstimates(catalog);
   const selected = selectSessionSteps(catalog, mode);
@@ -773,7 +832,7 @@ function renderPreview() {
   }
   const canStart = selected.steps.length > 0;
   const startButton = canStart
-    ? el("button", { class: "klar", type: "button", "data-testid": "confirm-start", onclick: () => startSession(catalog, { mode }) }, ["Start"])
+    ? el("button", { class: "klar", type: "button", "data-testid": "confirm-start", onclick: () => startSession(gymCatalog(state.preview.catalog), { mode }) }, ["Start"])
     : text("p", "Välj ett läge som har steg för att kunna starta.", { class: "warn" });
   const backButton = el("button", { class: "ghost", type: "button", "data-testid": "preview-back", onclick: closePreview }, ["Tillbaka"]);
   const baseLabel = `Baspass (~${estimatedMinutes(estimates.baseSeconds)} min)`;
@@ -781,7 +840,8 @@ function renderPreview() {
   app.append(
     el("section", { class: "card", "data-testid": "preview-view" }, [
       previewNextLine(catalog),
-      text("p", `${catalog.location} · ${selected.steps.length} steg i valt läge`, { class: "muted", "data-testid": "preview-meta" }),
+      renderGymToggle(),
+      text("p", `${gymLabel(catalog.location)} · ${selected.steps.length} steg i valt läge`, { class: "muted", "data-testid": "preview-meta" }),
       text("p", "Inget pass startas förrän du trycker Start.", { class: "muted" }),
       el("div", { class: "mode-toggle", role: "group", "aria-label": "Passläge" }, [
         el("button", {
@@ -1548,7 +1608,10 @@ async function fetchPlan() {
     render();
     return;
   }
-  const got = await getContentJson(fetch, { target: checked.target, token: state.token, path: planPath() });
+  const [got, gotEq] = await Promise.all([
+    getContentJson(fetch, { target: checked.target, token: state.token, path: planPath() }),
+    getContentJson(fetch, { target: checked.target, token: state.token, path: equipmentPath() }),
+  ]);
   if (got.kind !== "ok") {
     state.settingsError = formatPlanFetchError(got);
     state.settingsOk = "";
@@ -1562,17 +1625,29 @@ async function fetchPlan() {
     render();
     return;
   }
+  let equipmentRow = null;
+  if (gotEq.kind === "ok") {
+    const checkedEq = validateEquipment(gotEq.json);
+    if (checkedEq.ok) {
+      equipmentRow = { id: "equipment", equipment: checkedEq.equipment, validatedAt: new Date().toISOString(), source: "github" };
+    }
+  }
   const row = { id: "current", plan: valid.plan, validatedAt: new Date().toISOString(), source: "github" };
   try {
-    await withDb(["plans"], "readwrite", async (stores) => stores.plans.put(row));
+    await withDb(["plans"], "readwrite", async (stores) => {
+      stores.plans.put(row);
+      if (equipmentRow) stores.plans.put(equipmentRow);
+    });
   } catch {
     state.persistError = "Planen validerades men kunde inte cachas.";
   }
+  if (equipmentRow) state.equipment = equipmentRow.equipment;
   state.planMeta = { validatedAt: row.validatedAt, source: "github" };
   if (!state.active) state.plan = valid.plan;
   else state.fragmentNote = "Ny plan cachad. Pågående pass är oförändrat.";
   state.settingsError = "";
-  state.settingsOk = formatPlanFetchOk(valid.plan, new Date(row.validatedAt));
+  const eqNote = equipmentRow ? " Utrustning och gymersättningar hämtade." : (gotEq.kind === "ok" ? " Utrustningsfilen underkändes och hoppades över." : " Ingen utrustningsfil (gymväxling använder då bara platsnamn).");
+  state.settingsOk = formatPlanFetchOk(valid.plan, new Date(row.validatedAt)) + eqNote;
   render();
   refreshRemoteHistory().catch(() => {});
 }

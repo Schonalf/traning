@@ -274,3 +274,6 @@ dialog input[type="text"] { font-size: 1.6rem; padding: 0.5rem; text-align: cent
 label.radio { flex-direction: row; align-items: center; gap: 0.6rem; font-size: 1rem; padding: 0.35rem 0; }
 label.radio input { width: 1.3rem; height: 1.3rem; }
 .live-rest.rest-soon .phase-banner, body[data-phase="ready"] .phase-banner { font-size: 2.1rem; letter-spacing: 0.04em; }
+.gym-toggle-card { margin: 0.6rem 0 0.8rem; }
+.gym-heading { font-weight: 700; margin: 0 0 0.2rem; }
+.gym-toggle { margin-top: 0.2rem; }

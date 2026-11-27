@@ -17,6 +17,7 @@ const ALLOW = new Set([
   "lib/session-plan.mjs",
   "lib/rotation.mjs",
   "lib/progression.mjs",
+  "lib/gym.mjs",
   "lib/signal.mjs",
   "lib/timers.mjs",
   "lib/live.mjs",
@@ -24,7 +25,7 @@ const ALLOW = new Set([
 ]);
 
 const CACHE_PREFIX = `atlas-static-${encodeURIComponent(self.registration.scope)}-`;
-const CACHE = `${CACHE_PREFIX}v12`;
+const CACHE = `${CACHE_PREFIX}v13`;
 
 function scopePrefix() {
   const pathname = new URL(self.registration.scope).pathname;

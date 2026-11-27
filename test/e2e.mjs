@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright-core";
 import { demoPlan } from "../public/lib/demo-plan.mjs";
 
-const port = 4173;
+const port = Number(process.env.E2E_PORT || 4173);
 const base = `http://127.0.0.1:${port}`;
 const shots = "/workspace/traning-screenshots";
 const chrome = "/usr/bin/google-chrome";
@@ -28,7 +28,7 @@ try {
     args: ["--no-sandbox", "--disable-dev-shm-usage"],
   });
   try {
-    const runs = [runShellPaths, runHappy, runMobility, runOffline, runPersistAndFragment, runGithubGuard, runCursorGuards, runWakeFallback, runSignalSettings, runRealAlarmMedia, runAckPersistFailure, runEndMarker, runFetchPlanFeedback, runPreviewAndEarlyEnd, runNextPass, runCountdown, runRirAndProgression, runTimerEnd, runGhostBeep];
+    const runs = [runShellPaths, runHappy, runMobility, runOffline, runPersistAndFragment, runGithubGuard, runCursorGuards, runWakeFallback, runSignalSettings, runRealAlarmMedia, runAckPersistFailure, runEndMarker, runFetchPlanFeedback, runPreviewAndEarlyEnd, runGymToggle, runNextPass, runCountdown, runRirAndProgression, runTimerEnd, runGhostBeep];
     // ONLY=runGhostBeep npm run test:e2e runs one scenario.
     for (const run of runs) if (!process.env.ONLY || run.name === process.env.ONLY) await run(browser);
   } finally {
@@ -1076,3 +1076,21 @@ async function runGhostBeep(browser) {
   assert((await page.evaluate(() => globalThis.__sounds.length)) === 1, "nothing rings after the pass");
   await context.close();
 }
+
+
+async function runGymToggle(browser) {
+  const { context, page } = await newPage(browser);
+  await page.goto(base);
+  await page.getByTestId("gym-toggle").waitFor();
+  assert((await page.getByTestId("gym-jobbgym").getAttribute("aria-pressed")) === "true", "jobbgym default");
+  await page.getByTestId("gym-hemma").click();
+  assert((await page.getByTestId("gym-hemma").getAttribute("aria-pressed")) === "true", "hemma selected");
+  const meta = await page.locator("[data-testid^=start-] .muted").first().innerText();
+  assert(meta.toLowerCase().includes("hemma") || meta.toLowerCase().includes("atc"), "list shows home gym: " + meta);
+  await page.locator("[data-testid^=start-]").first().click();
+  await page.getByTestId("preview-view").waitFor();
+  const preview = await page.getByTestId("preview-meta").innerText();
+  assert(/hemmagym|atc|hemma/i.test(preview), "preview location follows toggle: " + preview);
+  await context.close();
+}
+

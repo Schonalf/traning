@@ -362,8 +362,9 @@ test("backup and service worker exclude tokens", () => {
   assert.match(sw, /ALLOW/);
   assert.match(sw, /atlas-static-/);
   assert.match(sw, /startsWith\(CACHE_PREFIX\)/);
-  assert.match(sw, /CACHE_PREFIX\}v12/);
+  assert.match(sw, /CACHE_PREFIX\}v13/);
   assert.match(sw, /cache: "reload"/);
+  assert.match(sw, /lib\/gym\.mjs/);
   for (const lib of ["timers", "live", "exercises"]) assert.match(sw, new RegExp(`"lib/${lib}\\.mjs"`));
   const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
   assert.match(html, /connect-src 'self' https:\/\/api\.github\.com/);
@@ -981,8 +982,12 @@ test("fetchCompletedMarkers reads tree + new markers only, GET only", async () =
 });
 
 test("shell lists rotation module in worker and Pages build", () => {
-  assert.match(readFileSync(new URL("../public/sw.js", import.meta.url), "utf8"), /"lib\/rotation\.mjs"/);
-  assert.match(readFileSync(new URL("../scripts/build-pages.mjs", import.meta.url), "utf8"), /"lib\/rotation\.mjs"/);
+  const sw = readFileSync(new URL("../public/sw.js", import.meta.url), "utf8");
+  const pages = readFileSync(new URL("../scripts/build-pages.mjs", import.meta.url), "utf8");
+  assert.match(sw, /"lib\/rotation\.mjs"/);
+  assert.match(pages, /"lib\/rotation\.mjs"/);
+  assert.match(sw, /"lib\/gym\.mjs"/);
+  assert.match(pages, /"lib\/gym\.mjs"/);
 });
 
 // ---- 5 s nedräkning ----
@@ -1305,4 +1310,186 @@ test("plan schema keeps an optional step description", () => {
   assert.equal(checked.ok, true);
   assert.equal(checked.plan.sessions[0].steps[0].description, "Kort beskrivning.");
   assert.equal("description" in checked.plan.sessions[0].steps[1], false);
+});
+
+import { adaptCatalog, adaptPlan, loadGroupKey, normalizeGymId, validateEquipment } from "../public/lib/gym.mjs";
+
+const fixtureEquipment = {
+  schemaVersion: 1,
+  gyms: [{ id: "jobbgym" }, { id: "hemma" }],
+  adaptations: {
+    hemma: {
+      "s1-legpress-work-1": {
+        exercise: "Goblet-böj",
+        equipment: "other",
+        load: { unit: "kg", mode: "total", value: 32 },
+        reps: { min: 10, max: 12, target: 10 },
+        loadGroup: "Goblet-böj@hemma",
+      },
+      "s1-pulldown-work-1": {
+        exercise: "Chins",
+        equipment: "bodyweight",
+        load: null,
+        reps: { min: 8, max: 10, target: 8 },
+        loadGroup: "Chins@hemma",
+      },
+    },
+  },
+};
+
+test("normalizeGymId falls back to jobbgym", () => {
+  assert.equal(normalizeGymId("hemma"), "hemma");
+  assert.equal(normalizeGymId("jobbgym"), "jobbgym");
+  assert.equal(normalizeGymId("atc"), "jobbgym");
+  assert.equal(normalizeGymId(null), "jobbgym");
+});
+
+test("validateEquipment requires both gyms", () => {
+  assert.equal(validateEquipment(null).ok, false);
+  assert.equal(validateEquipment({ gyms: [{ id: "jobbgym" }] }).ok, false);
+  assert.equal(validateEquipment(fixtureEquipment).ok, true);
+});
+
+test("adaptCatalog replaces jobbgym machines at hemma without inheriting loads", () => {
+  const catalog = {
+    id: "S1",
+    location: "jobbgym",
+    steps: [
+      {
+        id: "s1-legpress-work-1",
+        exercise: "Benpress",
+        phase: "work",
+        equipment: "machine",
+        location: "jobbgym",
+        load: { unit: "kg", mode: "total", value: 100 },
+        reps: { min: 10, max: 12, target: 10 },
+      },
+      {
+        id: "s1-pulldown-work-1",
+        exercise: "Latsdrag",
+        phase: "work",
+        equipment: "lat",
+        location: "jobbgym",
+        load: { unit: "kg", mode: "stack", value: 66 },
+        reps: { min: 8, max: 10, target: 8 },
+      },
+      {
+        id: "s1-press-work-1",
+        exercise: "Lutande hantelpress, neutralt grepp",
+        phase: "work",
+        equipment: "dumbbell",
+        location: "jobbgym",
+        load: { unit: "kg", mode: "per_hand", value: 30 },
+        reps: { min: 8, max: 10, target: 8 },
+      },
+    ],
+  };
+  const home = adaptCatalog(catalog, "hemma", fixtureEquipment);
+  assert.equal(home.location, "hemma");
+  assert.equal(home.steps[0].exercise, "Goblet-böj");
+  assert.equal(home.steps[0].load.value, 32);
+  assert.notEqual(home.steps[0].load.value, 100);
+  assert.equal(home.steps[0].loadGroup, "Goblet-böj@hemma");
+  assert.equal(home.steps[1].exercise, "Chins");
+  assert.equal(home.steps[1].load, null);
+  assert.equal(home.steps[2].exercise, "Lutande hantelpress, neutralt grepp");
+  assert.equal(home.steps[2].load.value, 30);
+  assert.equal(home.steps[2].location, "hemma");
+  const work = adaptCatalog(catalog, "jobbgym", fixtureEquipment);
+  assert.equal(work.steps[0].exercise, "Benpress");
+  assert.equal(work.steps[0].load.value, 100);
+  assert.equal(work.location, "jobbgym");
+});
+
+test("progression keeps goblet loads out of the leg-press group", () => {
+  const workStep = {
+    id: "s1-legpress-work-1",
+    exercise: "Benpress",
+    phase: "work",
+    equipment: "machine",
+    location: "jobbgym",
+    loadGroup: "Benpress@jobbgym",
+    load: { unit: "kg", mode: "total", value: 100 },
+    reps: { min: 10, max: 12, target: 10 },
+  };
+  const gobletEvent = {
+    eventId: "r1",
+    sessionId: "S",
+    type: "revision",
+    stepId: "s1-legpress-work-1",
+    revisesEventId: "c1",
+    prescribed: { exercise: "Goblet-böj", location: "hemma", loadGroup: "Goblet-böj@hemma", load: { value: 32 } },
+    actual: { weightKg: 32, reps: 12, rir: null },
+  };
+  const items = progressionForSession([workStep], [gobletEvent], "S");
+  assert.equal(items.length, 0);
+
+  const workEvent = {
+    eventId: "c2",
+    sessionId: "S",
+    type: "completion",
+    stepId: "s1-legpress-work-1",
+    revisesEventId: null,
+    prescribed: { exercise: "Benpress", location: "jobbgym", loadGroup: "Benpress@jobbgym", load: { value: 100 } },
+    actual: { weightKg: 100, reps: 12, rir: 2 },
+  };
+  const workItems = progressionForSession([workStep], [workEvent], "S");
+  assert.equal(workItems.length, 1);
+  assert.equal(workItems[0].exercise, "Benpress");
+  assert.match(workItems[0].text, /100 kg/);
+
+  const homeStep = {
+    ...workStep,
+    exercise: "Goblet-böj",
+    equipment: "other",
+    location: "hemma",
+    loadGroup: "Goblet-böj@hemma",
+    load: { unit: "kg", mode: "total", value: 32 },
+  };
+  const homeItems = progressionForSession([homeStep], [gobletEvent], "S");
+  assert.equal(homeItems.length, 1);
+  assert.equal(homeItems[0].exercise, "Goblet-böj");
+  assert.match(homeItems[0].text, /32 kg/);
+  assert.equal(homeItems[0].text.includes("100"), false);
+});
+
+test("loadGroupKey prefers explicit group then exercise@location", () => {
+  assert.equal(loadGroupKey({ loadGroup: "Goblet-böj@hemma", exercise: "Benpress", location: "jobbgym" }), "Goblet-böj@hemma");
+  assert.equal(loadGroupKey({ exercise: "Benpress", location: "jobbgym" }), "Benpress@jobbgym");
+});
+
+test("old events without loadGroup still stay in their own variant", () => {
+  const workStep = {
+    id: "s1-legpress-work-1",
+    exercise: "Benpress",
+    phase: "work",
+    equipment: "machine",
+    location: "jobbgym",
+    loadGroup: "Benpress@jobbgym",
+    load: { unit: "kg", mode: "total", value: 100 },
+    reps: { min: 10, max: 12, target: 10 },
+  };
+  const oldGoblet = {
+    eventId: "r1",
+    sessionId: "S",
+    type: "revision",
+    stepId: "s1-legpress-work-1",
+    revisesEventId: "c1",
+    prescribed: { exercise: "Goblet-böj", location: "hemma", load: { value: 32 } },
+    actual: { weightKg: 32, reps: 12, rir: null },
+  };
+  assert.equal(progressionForSession([workStep], [oldGoblet], "S").length, 0);
+
+  const homeStep = {
+    ...workStep,
+    exercise: "Goblet-böj",
+    equipment: "other",
+    location: "hemma",
+    loadGroup: "Goblet-böj@hemma",
+    load: { unit: "kg", mode: "total", value: 32 },
+  };
+  const homeItems = progressionForSession([homeStep], [oldGoblet], "S");
+  assert.equal(homeItems.length, 1);
+  assert.equal(homeItems[0].exercise, "Goblet-böj");
+  assert.match(homeItems[0].text, /32 kg/);
 });

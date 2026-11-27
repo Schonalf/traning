@@ -63,6 +63,7 @@ export function completionEvent({ sessionId, step, actual, nowIso, revisesEventI
       rir: step.rir ?? null,
       durationSeconds: step.durationSeconds ?? null,
       restSeconds: step.restSeconds ?? 0,
+      loadGroup: step.loadGroup || (step.exercise && step.location ? `${step.exercise}@${step.location}` : null),
     },
     actual: { ...actual },
     createdAt: nowIso,
