@@ -22,6 +22,7 @@ const files = [
   "lib/session-plan.mjs",
   "lib/rotation.mjs",
   "lib/progression.mjs",
+  "lib/gym.mjs",
   "lib/signal.mjs",
 ];
 

@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright-core";
 import { demoPlan } from "../public/lib/demo-plan.mjs";
 
-const port = 4173;
+const port = Number(process.env.E2E_PORT || 4173);
 const base = `http://127.0.0.1:${port}`;
 const shots = "/workspace/traning-screenshots";
 const chrome = "/usr/bin/google-chrome";
@@ -42,6 +42,7 @@ try {
     await runEndMarker(browser);
     await runFetchPlanFeedback(browser);
     await runPreviewAndEarlyEnd(browser);
+    await runGymToggle(browser);
     await runNextPass(browser);
     await runCountdown(browser);
     await runRirAndProgression(browser);
@@ -995,3 +996,21 @@ async function runTimerEnd(browser) {
   assert(beeps >= 12, "countdown + end alarms: " + beeps);
   await context.close();
 }
+
+
+async function runGymToggle(browser) {
+  const { context, page } = await newPage(browser);
+  await page.goto(base);
+  await page.getByTestId("gym-toggle").waitFor();
+  assert((await page.getByTestId("gym-jobbgym").getAttribute("aria-pressed")) === "true", "jobbgym default");
+  await page.getByTestId("gym-hemma").click();
+  assert((await page.getByTestId("gym-hemma").getAttribute("aria-pressed")) === "true", "hemma selected");
+  const meta = await page.locator("[data-testid^=start-] .muted").first().innerText();
+  assert(meta.toLowerCase().includes("hemma") || meta.toLowerCase().includes("atc"), "list shows home gym: " + meta);
+  await page.locator("[data-testid^=start-]").first().click();
+  await page.getByTestId("preview-view").waitFor();
+  const preview = await page.getByTestId("preview-meta").innerText();
+  assert(/hemmagym|atc|hemma/i.test(preview), "preview location follows toggle: " + preview);
+  await context.close();
+}
+

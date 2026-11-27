@@ -10,6 +10,8 @@
  * Slow rehab sets (priority 1 with a set duration) only step up when pain ≤ 3/10.
  */
 
+import { loadGroupKey, sameLoadGroup } from "./gym.mjs";
+
 /** RIR is only meaningful on strength work sets: phase "work" with a rep range. */
 export function rirApplies(step) {
   return Boolean(step && step.phase === "work" && step.reps && (step.reps.min != null || step.reps.max != null || step.reps.target != null));
@@ -64,12 +66,14 @@ export function progressionForSession(steps, events, sessionId) {
     if (!rirApplies(step)) continue;
     const event = sets.get(step.id);
     if (!event || event.actual?.reps == null) continue;
-    const key = step.exercise;
-    if (!groups.has(key)) groups.set(key, { step, rows: [] });
+    if (!sameLoadGroup(step, event)) continue;
+    const key = loadGroupKey(step, event);
+    const exercise = event.prescribed?.exercise || step.exercise;
+    if (!groups.has(key)) groups.set(key, { step, exercise, rows: [] });
     groups.get(key).rows.push({ step, reps: event.actual.reps, weightKg: event.actual.weightKg });
   }
   const out = [];
-  for (const [exercise, { step, rows }] of groups) {
+  for (const [, { step, exercise, rows }] of groups) {
     const min = step.reps.min ?? step.reps.target ?? null;
     const max = step.reps.max ?? step.reps.target ?? null;
     const weights = rows.map((r) => r.weightKg).filter((w) => typeof w === "number");

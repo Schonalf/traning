@@ -172,3 +172,7 @@ dialog::backdrop { background: rgba(28, 25, 21, 0.45); }
 .progression h3 { font-size: 1rem; margin: 0.8rem 0 0.2rem; }
 .progression li { margin: 0.3rem 0; font-size: 0.92rem; }
 .countdown-label.done { color: var(--warn); }
+
+.gym-toggle-card { margin: 0.6rem 0 0.8rem; }
+.gym-heading { font-weight: 700; margin: 0 0 0.2rem; }
+.gym-toggle { margin-top: 0.2rem; }
