@@ -6,7 +6,10 @@ import { fetchCompletedMarkers, formatPlanFetchError, formatPlanFetchOk, getCont
 import { progressionForSession, rirApplies } from "./lib/progression.mjs";
 import { localHistory, markerToHistory, mergeHistory, orderedSessions, shortDate, suggestNext } from "./lib/rotation.mjs";
 import { elapsedSeconds, formatClock, startRest, tickRest } from "./lib/rest.mjs";
-import { DEFAULT_SIGNAL, MUSIC_LABELS, VIBRATE, VOLUME_LABELS, VOLUME_LEVELS, alarmSamples, alarmSeconds, encodeWav, goSamples, normalizeSignal, preBeepFor, preBeepSamples, workEndIsFresh } from "./lib/signal.mjs";
+import { DEFAULT_SIGNAL, MIX_NOTES, SOUND_MODES, SOUND_MODE_NOTES, VIBRATE, VOLUME_LABELS, VOLUME_LEVELS, alarmSamples, encodeWav, goSamples, normalizeSignal, preBeepFor, soundsOn, vibrationOn, workEndIsFresh } from "./lib/signal.mjs";
+import { createTimerHub } from "./lib/timers.mjs";
+import { doseParts, setPosition } from "./lib/live.mjs";
+import { exerciseDescription } from "./lib/exercises.mjs";
 import { decodePlanFragment, validatePlan } from "./lib/schema.mjs";
 import {
   PRIORITY_LABELS,
@@ -51,7 +54,11 @@ const state = {
   remoteStatus: "idle",
 };
 
-const APP_VERSION = "2026-11-18-tydlig-signal-pausar-musik";
+const APP_VERSION = "2026-11-27-tydlig-livevy";
+
+/** Exactly one live timer (rest or timed hold) at a time. */
+const timers = createTimerHub();
+globalThis.__atlasActiveTimer = () => timers.active(); // read-only probe for tests
 
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -249,25 +256,23 @@ function equipmentLabel(equipment) {
 }
 
 /*
- * Signals. Sounds are played through <audio> elements (see lib/signal.mjs for
- * why): on Android Chrome/Brave that takes audio focus, so the alarm pauses
- * (or ducks) Spotify instead of being mixed quietly underneath it. Web Audio
- * is only a fallback when an <audio> element cannot play.
+ * Signals (see lib/signal.mjs for what a web page can do on Android).
+ * - "duck": one short (~1.2 s) <audio> clip. Chromium asks Android for
+ *   transient, may-duck audio focus, so the music is lowered for about a
+ *   second and comes back by itself. Nothing longer than 5 s is ever played.
+ * - "mix": Web Audio oscillator, no audio focus: the music is not touched.
+ * - "vibrate": navigator.vibrate only. "off": nothing.
+ * No MediaSession metadata is set and nothing is played muted to "unlock"
+ * audio, so starting a pass never touches the music.
  */
-const sounds = { urls: {}, players: {}, primed: false };
-const ALARM_AUDIBLE_SECONDS = 3.9;
-
-function soundKey(kind) {
-  return kind === "alarm" ? `alarm-${state.signal.music}` : kind;
-}
+const sounds = { urls: {}, players: {} };
 
 function soundUrl(kind) {
-  const key = soundKey(kind);
-  if (!sounds.urls[key]) {
-    const samples = kind === "alarm" ? alarmSamples(alarmSeconds(state.signal.music)) : kind === "go" ? goSamples() : preBeepSamples();
-    sounds.urls[key] = URL.createObjectURL(new Blob([encodeWav(samples)], { type: "audio/wav" }));
+  if (!sounds.urls[kind]) {
+    const samples = kind === "alarm" ? alarmSamples() : goSamples();
+    sounds.urls[kind] = URL.createObjectURL(new Blob([encodeWav(samples)], { type: "audio/wav" }));
   }
-  return sounds.urls[key];
+  return sounds.urls[kind];
 }
 
 function player(kind) {
@@ -276,50 +281,32 @@ function player(kind) {
   if (!node) {
     node = new Audio();
     node.preload = "auto";
-    sounds.players[kind] = node;
-  }
-  const key = soundKey(kind);
-  if (node.dataset.sound !== key) {
     node.src = soundUrl(kind);
-    node.dataset.sound = key;
+    node.dataset.sound = kind;
+    sounds.players[kind] = node;
   }
   return node;
 }
 
+/** Called inside taps: prepares the chosen sound path without playing anything. */
 function unlockAudio() {
-  if (!sounds.primed) {
-    sounds.primed = true;
-    for (const kind of ["alarm", "tick", "go"]) {
+  if (state.signal.mode === "duck") {
+    for (const kind of ["alarm", "go"]) {
       try {
-        player(kind)?.load();
+        player(kind);
       } catch {
-        /* fallback below */
-      }
-    }
-    // Prime playback inside the user gesture with a muted short clip only, so
-    // starting a pass never takes audio focus from the music.
-    const tick = player("tick");
-    if (tick) {
-      tick.muted = true;
-      const pending = tick.play?.();
-      if (pending && typeof pending.then === "function") {
-        pending.then(() => { tick.pause(); tick.currentTime = 0; tick.muted = false; state.audioNote = ""; }).catch(() => {
-          tick.muted = false;
-          sounds.primed = false;
-          showAudioNote("Webbläsaren blockerar ljud. Passet fortsätter. Tryck på skärmen, eller Testa signal i Inställningar.");
-        });
-      } else {
-        tick.muted = false;
+        /* no <audio> support: fall back to Web Audio when ringing */
       }
     }
   }
+  if (state.signal.mode !== "mix") return;
   const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
   if (!AC) return;
   try {
     if (!state.audio) state.audio = new AC();
     state.audio.resume?.()?.catch?.(() => {});
   } catch {
-    /* Web Audio is only the fallback */
+    /* Web Audio unavailable */
   }
 }
 
@@ -327,80 +314,61 @@ function showAudioNote(message) {
   state.audioNote = message;
   const note = document.querySelector("[data-testid=audio-note]");
   if (note) note.textContent = message;
-  else document.querySelector("[data-testid=step-view]")?.append(text("p", message, { class: "warn", "data-testid": "audio-note" }));
+  else document.querySelector("[data-testid=step-view], [data-testid=rest-view]")?.append(text("p", message, { class: "warn small", "data-testid": "audio-note" }));
 }
 
-function webAudioBeep(frequency = 1046, seconds = 0.4) {
-  if (!state.audio) return;
+/** Web Audio notes, scheduled on the audio clock (no setTimeout to leak). */
+function mixBeep(kind) {
+  unlockAudio();
+  const ctx = state.audio;
+  if (!ctx) return false;
   try {
-    state.audio.resume?.()?.catch?.(() => {});
-    const osc = state.audio.createOscillator();
-    const gain = state.audio.createGain();
-    osc.type = "square";
-    osc.frequency.value = frequency;
-    gain.gain.setValueAtTime(0.0001, state.audio.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.6, state.audio.currentTime + 0.01);
-    gain.gain.exponentialRampToValueAtTime(0.0001, state.audio.currentTime + seconds);
-    osc.connect(gain);
-    gain.connect(state.audio.destination);
-    osc.start();
-    osc.stop(state.audio.currentTime + seconds + 0.01);
+    ctx.resume?.()?.catch?.(() => {});
+    const peak = 0.5 * (VOLUME_LEVELS[state.signal.volume] ?? 0.65);
+    for (const [freq, at, dur] of MIX_NOTES[kind] || MIX_NOTES.go) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const t0 = ctx.currentTime + at;
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.exponentialRampToValueAtTime(peak, t0 + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** kind: "alarm" | "go". */
+function playSound(kind) {
+  const mode = state.signal.mode;
+  if (mode === "mix") {
+    globalThis.__signalLog?.push({ sound: `mix-${kind}`, at: Date.now() });
+    mixBeep(kind);
+    return;
+  }
+  if (mode !== "duck") return;
+  const node = player(kind);
+  if (!node) return;
+  globalThis.__signalLog?.push({ sound: `duck-${kind}`, at: Date.now() });
+  try {
+    node.volume = VOLUME_LEVELS[state.signal.volume] ?? 0.65;
+    node.currentTime = 0;
+    const pending = node.play();
+    pending?.catch?.(() => showAudioNote("Webbläsaren stoppade pipet. Tryck en gång på skärmen, eller Testa signal i Inställningar."));
   } catch {
     /* nothing more to try */
   }
 }
 
-function alarmAudible() {
-  const node = sounds.players.alarm;
-  return Boolean(node && !node.paused && node.currentTime < ALARM_AUDIBLE_SECONDS);
-}
-
-function setAlarmMetadata(title) {
-  try {
-    if (globalThis.MediaMetadata && navigator.mediaSession) {
-      navigator.mediaSession.metadata = new MediaMetadata({ title, artist: "Atlas träning" });
-    }
-  } catch {
-    /* optional */
-  }
-}
-
-/** kind: "alarm" | "tick" | "go". Resolves true when the <audio> path played. */
-function playSound(kind, title = "") {
-  if (!state.signal.enabled) return Promise.resolve(false);
-  const node = player(kind);
-  const fallback = () => {
-    if (kind === "alarm") {
-      webAudioBeep(1400, 0.4);
-      setTimeout(() => webAudioBeep(1900, 0.4), 500);
-      setTimeout(() => webAudioBeep(1400, 0.4), 1000);
-    } else {
-      webAudioBeep(kind === "go" ? 1800 : 1200, kind === "go" ? 0.4 : 0.12);
-    }
-  };
-  if (!node) {
-    fallback();
-    return Promise.resolve(false);
-  }
-  try {
-    node.muted = false;
-    node.volume = VOLUME_LEVELS[state.signal.volume] ?? 1;
-    node.currentTime = 0;
-    if (kind === "alarm") setAlarmMetadata(title || "Tiden är slut");
-    const pending = node.play();
-    if (!pending || typeof pending.then !== "function") return Promise.resolve(true);
-    return pending.then(() => true).catch(() => {
-      showAudioNote("Webbläsaren stoppade larmljudet. Tryck på skärmen en gång, eller Testa signal i Inställningar.");
-      fallback();
-      return false;
-    });
-  } catch {
-    fallback();
-    return Promise.resolve(false);
-  }
-}
-
 function vibrate(pattern) {
+  if (!vibrationOn(state.signal)) return;
   try {
     if (typeof navigator.vibrate === "function") navigator.vibrate(pattern);
   } catch {
@@ -408,11 +376,11 @@ function vibrate(pattern) {
   }
 }
 
-/** The ring: loud alarm through the media path plus a long vibration. */
+/** Timer end: short beep (per mode) plus vibration. */
 function ringAlarm(title) {
   globalThis.__signalLog?.push({ kind: "alarm", title, at: Date.now() });
   vibrate(VIBRATE.alarm);
-  return playSound("alarm", title);
+  if (soundsOn(state.signal)) playSound("alarm");
 }
 
 function stopAlarm() {
@@ -424,15 +392,15 @@ function stopAlarm() {
     } catch {
       /* ignore */
     }
-    vibrate(0);
   }
 }
 
+/** Get-ready 3-2-1: vibration ticks only (ducking music every second is worse). "go" also beeps. */
 function tickSignal(kind) {
   globalThis.__signalLog?.push({ kind, at: Date.now() });
-  if (kind === "tick" && alarmAudible()) return;
   vibrate(kind === "go" ? VIBRATE.go : VIBRATE.tick);
-  playSound(kind);
+  if (kind === "go" && soundsOn(state.signal)) playSound("go");
+  else if (kind === "tick" && state.signal.mode === "mix") mixBeep("tick");
 }
 
 async function requestWake() {
@@ -509,7 +477,15 @@ async function boot() {
   }, { capture: true });
   if ("serviceWorker" in navigator) {
     const scopeUrl = new URL("./", import.meta.url);
-    navigator.serviceWorker.register(new URL("sw.js", scopeUrl), { scope: scopeUrl.href }).catch(() => {});
+    navigator.serviceWorker.register(new URL("sw.js", scopeUrl), { scope: scopeUrl.href }).then((reg) => reg.update?.()).catch(() => {});
+    // A new version took over: reload once to use it, but never in the middle of a pass.
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener?.("controllerchange", () => {
+      if (!hadController || reloaded || state.active) return;
+      reloaded = true;
+      location.reload();
+    });
   }
   render();
   window.addEventListener("hashchange", () => {
@@ -636,8 +612,8 @@ function headingTitle() {
 }
 
 function render() {
-  clearInterval(durationTimer);
-  clearInterval(restTimer);
+  timers.stopAll();
+  setLivePhase("");
   app.replaceChildren();
   app.append(
     el("header", { class: "top" }, [
@@ -743,7 +719,7 @@ function stepExtraLines(step) {
 
 function previewStepLines(step) {
   const rest = step.restSeconds ? `Vila ${step.restSeconds} s` : "Ingen vila";
-  const duration = step.durationSeconds != null ? `Tid ${step.durationSeconds} s` : null;
+  const duration = timerKind(step) ? `Tid ${step.durationSeconds} s` : null;
   return el("div", { class: "step-line", "data-testid": `preview-step-${step.id}` }, [
     text("p", `${phaseLabel(step.phase)}: ${weightLine(step)}. ${duration || repsLine(step)}. ${rest}`),
     step.notes ? text("p", step.notes, { class: "muted" }) : null,
@@ -874,77 +850,104 @@ async function startSession(catalog, { mode = "full" } = {}) {
   render();
 }
 
+/** Full-screen colour for the live view: "work" (green), "ready" (amber), "rest" (blue), "" (normal). */
+function setLivePhase(phase) {
+  if (document.body.dataset.phase !== phase) document.body.dataset.phase = phase;
+}
+
+function moreActions(buttons) {
+  return el("details", { class: "more-actions", "data-testid": "more-actions" }, [
+    text("summary", "Fler val"),
+    el("div", { class: "stack" }, buttons),
+  ]);
+}
+
+function planNotes(step, { withAlternative = true } = {}) {
+  const lines = [
+    step.notes ? text("p", step.notes, { "data-testid": "step-notes" }) : null,
+    rirLine(step),
+    step.supersetGroup ? text("p", `Superset${step.supersetOrder ? ` del ${step.supersetOrder}` : ""}. Byt inte station mitt i varvet.`, { "data-testid": "step-superset" }) : null,
+    withAlternative && step.alternative ? text("p", `Alternativ: ${step.alternative}`, { "data-testid": "step-alternative" }) : null,
+    text("p", `Plats: ${step.location || "–"}. Vikt: ${weightLine(step)}. ${repsLine(step)}.`, { "data-testid": "prescribed" }),
+  ].filter(Boolean);
+  return el("details", { class: "plan-notes", "data-testid": "plan-notes" }, [text("summary", "Planens anteckningar"), ...lines]);
+}
+
+function liveMeta(session, step) {
+  const steps = session.planSnapshot.steps;
+  return el("p", { class: "live-meta", "data-testid": "live-meta" }, [
+    text("span", phaseLabel(step.phase), { class: "chip", "data-testid": "phase-chip" }),
+    ` ${[setPosition(steps, session.stepIndex), equipmentLabel(step.equipment), `steg ${session.stepIndex + 1}/${steps.length}`].filter(Boolean).join(" · ")}`,
+  ]);
+}
+
 function renderSession() {
   const session = state.active;
   if (session.phase === "rest") return renderRest();
   const step = currentStep(session);
   if (!step) return renderDone();
-  const prescribed = el("div", { "data-testid": "prescribed" }, [
-    text("p", `Fas: ${phaseLabel(step.phase)}`),
-    text("p", `Plats: ${step.location}`),
-    text("p", `Utrustning: ${equipmentLabel(step.equipment)}`),
-    text("p", weightLine(step)),
-    text("p", repsLine(step)),
-    rirLine(step),
-    step.durationSeconds != null ? text("p", `Tid: ${step.durationSeconds} s`, { "data-testid": "duration-prescribed" }) : null,
-    step.notes ? text("p", step.notes, { class: "muted" }) : null,
-    ...stepExtraLines(step),
+  const kind = timerKind(step);
+  const left = kind ? countdownLeft(session, step, Date.now()) : 0;
+  setLivePhase(left ? "ready" : "work");
+  const dose = doseParts(step);
+  const description = exerciseDescription(step);
+  const card = el("section", { class: "live live-work", "data-testid": "step-view" }, [
+    text("p", left ? "GÖR DIG REDO" : "TRÄNA", { class: "phase-banner", "data-testid": "phase-banner" }),
+    liveMeta(session, step),
+    text("h2", step.exercise, { class: "live-exercise", "data-testid": "exercise" }),
+    text("p", dose.main, { class: "live-dose", "data-testid": "dose" }),
+    dose.sub ? text("p", dose.sub, { class: "live-dose-sub", "data-testid": "dose-sub" }) : null,
   ]);
-  const card = el("section", { class: "card", "data-testid": "step-view" }, [
-    text("p", `${session.stepIndex + 1} / ${session.planSnapshot.steps.length}`, { class: "muted" }),
-    text("h2", step.exercise, { "data-testid": "exercise" }),
-    prescribed,
-  ]);
-  if (step.durationSeconds != null) {
-    const left = countdownLeft(session, step, Date.now());
-    if (!left) countdownShown = 0;
-    card.insertBefore(text("p", left ? "Gör dig redo – tiden startar om" : "Tiden går", { class: left ? "countdown-label" : "countdown-label running", "data-testid": "countdown-label" }), prescribed);
-    card.insertBefore(text("p", left ? String(left) : liveDurationText(session, step), { class: left ? "clock countdown" : "clock", "data-testid": "duration-clock", "data-countdown": String(left) }), prescribed);
-    const kind = timerKind(step);
-    const hint = kind === "overtime"
-      ? "Stretch: tiden får gå över om du vill förlänga. Tryck Klar när du är färdig."
-      : kind === "auto"
-        ? "Vid noll piper appen, sparar steget och går vidare själv. Klar avslutar tidigare."
-        : "Tiden stannar på noll. Tryck Klar och fyll i reps.";
-    card.append(text("p", hint, { class: "muted", "data-testid": "timer-hint", "data-kind": kind }));
-    card.append(el("button", { class: "ghost", type: "button", "data-testid": "restart-countdown", onclick: restartCountdown }, ["Starta om tiden (5 s nedräkning)"]));
+  if (kind) {
+    card.append(
+      text("p", left ? "Tiden startar om" : "Tiden går", { class: "countdown-label", "data-testid": "countdown-label" }),
+      text("p", left ? String(left) : liveDurationText(session, step), { class: left ? "clock countdown" : "clock", "data-testid": "duration-clock", "data-countdown": String(left) })
+    );
   }
-  card.append(
-    el("div", { class: "stack" }, [
-      el("button", { class: "klar", type: "button", "data-testid": "klar", onclick: () => openDialog() }, ["Klar"]),
-      el("button", { class: "ghost", type: "button", "data-testid": "skip", onclick: skipStep }, ["Hoppa över utan att markera klar"]),
-      el("button", { class: "ghost", type: "button", "data-testid": "abandon", onclick: abandon }, ["Avbryt pass"]),
-      el("button", { class: "ghost end-early", type: "button", "data-testid": "end-early", onclick: openEndEarlyDialog }, ["Avsluta passet nu (tidsnöd)"]),
-    ])
-  );
-  card.append(text("p", state.wakeNote || "Om skärmlåset saknas: håll skärmen tänd manuellt.", { class: state.wakeNote ? "warn" : "muted", "data-testid": "wake-note" }));
-  if (state.audioNote) card.append(text("p", state.audioNote, { class: "warn", "data-testid": "audio-note" }));
-  card.append(text("p", SIGNAL_HINT, { class: "muted", "data-testid": "signal-hint" }));
+  card.append(el("button", { class: "klar live-klar", type: "button", "data-testid": "klar", onclick: () => openDialog() }, ["KLAR"]));
+  if (description) card.append(text("p", description, { class: "live-desc", "data-testid": "exercise-description" }));
+  card.append(planNotes(step));
+  if (kind) {
+    const hint = kind === "overtime"
+      ? "Stretch: tiden får gå över. Tryck Klar när du är färdig."
+      : kind === "auto"
+        ? "Vid noll sparas steget och appen går vidare själv. Klar avslutar tidigare."
+        : "Tiden stannar på noll. Tryck Klar och bekräfta vikten.";
+    card.append(text("p", hint, { class: "muted small", "data-testid": "timer-hint", "data-kind": kind }));
+  }
+  card.append(moreActions([
+    kind ? el("button", { class: "ghost", type: "button", "data-testid": "restart-countdown", onclick: restartCountdown }, ["Starta om tiden (5 s nedräkning)"]) : null,
+    el("button", { class: "ghost", type: "button", "data-testid": "skip", onclick: skipStep }, ["Hoppa över utan att markera klar"]),
+    el("button", { class: "ghost", type: "button", "data-testid": "abandon", onclick: abandon }, ["Avbryt pass"]),
+    el("button", { class: "ghost end-early", type: "button", "data-testid": "end-early", onclick: openEndEarlyDialog }, ["Avsluta passet nu (tidsnöd)"]),
+  ]));
+  if (state.wakeNote) card.append(text("p", state.wakeNote, { class: "warn small", "data-testid": "wake-note" }));
+  if (state.audioNote) card.append(text("p", state.audioNote, { class: "warn small", "data-testid": "audio-note" }));
   app.append(card);
-  if (step.durationSeconds != null) armDuration();
+  if (kind) armDuration();
 }
 
-const SIGNAL_HINT = "Larmet ringer när tiden är slut och pausar musiken. Ha appen öppen med skärmen tänd; med låst skärm eller appen i bakgrunden kan det komma sent eller utebli.";
-
-let durationTimer = 0;
-let countdownShown = 0;
+/** Timed holds only (planks, intervals, stretches). Sets counted in reps have no set timer. */
 function armDuration() {
-  clearInterval(durationTimer);
-  durationTimer = setInterval(() => {
+  let shown = countdownLeft(state.active, currentStep(), Date.now());
+  timers.start("work", () => {
     const node = document.querySelector("[data-testid=duration-clock]");
     const label = document.querySelector("[data-testid=countdown-label]");
+    const banner = document.querySelector("[data-testid=phase-banner]");
     const step = currentStep();
-    if (!node || !step || !state.active || state.active.phase !== "step") return;
-    const left = countdownLeft(state.active, step, Date.now());
-    if (left !== countdownShown) {
-      const previous = countdownShown;
-      countdownShown = left;
-      if (left > 0 && preBeepFor(left) && previous > left) {
-        tickSignal("tick");
-      } else if (left === 0 && previous > 0) {
-        tickSignal("go");
-      }
+    if (!node || !step || !state.active || state.active.phase !== "step" || !timerKind(step)) {
+      timers.stopAll();
+      return;
     }
+    const left = countdownLeft(state.active, step, Date.now());
+    if (left !== shown) {
+      const previous = shown;
+      shown = left;
+      if (left > 0 && preBeepFor(left) && previous > left) tickSignal("tick");
+      else if (left === 0 && previous > 0) tickSignal("go");
+    }
+    setLivePhase(left ? "ready" : "work");
+    if (banner) banner.textContent = left ? "GÖR DIG REDO" : "TRÄNA";
     node.dataset.countdown = String(left);
     node.className = left ? "clock countdown" : "clock";
     node.textContent = left ? String(left) : liveDurationText(state.active, step);
@@ -954,10 +957,7 @@ function armDuration() {
       onWorkTimerZero(state.active, step);
       return;
     }
-    if (label) {
-      label.textContent = left ? "Gör dig redo – tiden startar om" : "Tiden går";
-      label.className = left ? "countdown-label" : "countdown-label running";
-    }
+    if (label) label.textContent = left ? "Tiden startar om" : "Tiden går";
   }, 100);
 }
 
@@ -1080,6 +1080,8 @@ function openDialog(forcedStep = null, forcedSession = null) {
   const step = forcedStep || currentStep();
   if (forcedSession) state.active = forcedSession;
   if (!step || state.saving) return;
+  // While the Klar dialog covers the screen no timer may run behind it.
+  timers.stopAll();
   state.formError = "";
   const values = prefill(step);
   const dialog = el("dialog", { "data-testid": "klar-dialog" });
@@ -1088,23 +1090,26 @@ function openDialog(forcedStep = null, forcedSession = null) {
   const rir = el("input", { id: "actual-rir", "data-testid": "actual-rir", type: "text", inputmode: "numeric", value: values.rir, autocomplete: "off" });
   const error = text("p", "", { class: "warn", "data-testid": "form-error" });
   const elapsed = elapsedSeconds(state.active.stepStartedAt, Date.now());
-  dialog.append(
-    text("h2", "Utfört"),
-    text("p", "Föreskrivet och utfört hålls isär. Okänd vikt är tom, inte noll. Komma fungerar som decimal.", { class: "muted" }),
-    text("p", `Föreskrivet: ${weightLine(step)}. ${repsLine(step)}.`),
+  dialog.append(...[
+    text("h2", `Utfört – ${step.exercise}`),
+    text("p", `Föreskrivet: ${weightLine(step)}. ${repsLine(step)}.`, { class: "muted small" }),
     step.load ? el("label", {}, ["Utförd vikt (kg)", weight]) : text("p", "Ingen vikt på det här steget."),
-    step.reps ? el("label", {}, ["Utförda reps", reps]) : null,
+    step.reps ? el("label", {}, ["Utförda reps", el("div", { class: "stepper" }, [
+      el("button", { class: "ghost step-btn", type: "button", "data-testid": "reps-minus", "aria-label": "En rep färre", onclick: () => bumpReps(reps, -1) }, ["−"]),
+      reps,
+      el("button", { class: "ghost step-btn", type: "button", "data-testid": "reps-plus", "aria-label": "En rep till", onclick: () => bumpReps(reps, 1) }, ["+"]),
+    ])]) : null,
     rirApplies(step)
       ? el("details", { class: "rir-details", "data-testid": "rir-details" }, [
           text("summary", "RIR (valfritt, behövs inte)"),
           el("label", {}, ["Utförd RIR", rir]),
         ])
       : null,
-    text("p", `Förfluten tid: ${elapsed} s`, { "data-testid": "elapsed" }),
     error,
-    el("button", { class: "confirm", type: "button", "data-testid": "confirm", onclick: () => confirmDialog(dialog, { weight, reps, rir }) }, ["Klar – spara dessa värden"]),
-    el("button", { class: "ghost", type: "button", onclick: () => dialog.close() }, ["Stäng utan att spara"])
-  );
+    el("button", { class: "confirm", type: "button", "data-testid": "confirm", onclick: () => confirmDialog(dialog, { weight, reps, rir }) }, ["Spara"]),
+    el("button", { class: "ghost", type: "button", "data-testid": "dialog-cancel", onclick: () => dialog.close() }, ["Stäng utan att spara"]),
+    text("p", `Förfluten tid: ${elapsed} s. Okänd vikt lämnas tom, inte 0. Komma fungerar som decimal.`, { class: "muted small", "data-testid": "elapsed" })
+  ].filter(Boolean));
   document.body.append(dialog);
   dialog.showModal();
   const persistDraft = () => {
@@ -1123,7 +1128,10 @@ function openDialog(forcedStep = null, forcedSession = null) {
   rir.addEventListener("input", persistDraft);
   dialog.addEventListener("close", () => {
     dialog.remove();
-    if (!state.revisionOf) return;
+    if (!state.revisionOf) {
+      if (state.active) render(); // re-arm the visible view (and its timer, if any)
+      return;
+    }
     state.revisionOf = null;
     state.saving = false;
     if (state.active && state.active.phase !== "step" && state.active.phase !== "rest") {
@@ -1241,8 +1249,16 @@ async function abandon() {
   render();
 }
 
+function bumpReps(input, delta) {
+  const current = Number.parseInt(input.value, 10);
+  const next = Math.max(0, Math.min(100, (Number.isFinite(current) ? current : 0) + delta));
+  input.value = String(next);
+  input.dispatchEvent(new Event("input"));
+}
+
 function openEndEarlyDialog() {
   if (!state.active || state.saving) return;
+  timers.stopAll();
   const dialog = el("dialog", { "data-testid": "end-early-dialog" });
   dialog.append(
     text("h2", "Avsluta passet nu?"),
@@ -1251,7 +1267,10 @@ function openEndEarlyDialog() {
     el("button", { class: "ghost", type: "button", "data-testid": "cancel-end-early", onclick: () => dialog.close() }, ["Fortsätt passet"])
   );
   document.body.append(dialog);
-  dialog.addEventListener("close", () => dialog.remove());
+  dialog.addEventListener("close", () => {
+    dialog.remove();
+    render();
+  });
   dialog.showModal();
 }
 
@@ -1278,67 +1297,77 @@ async function confirmEndEarly(dialog) {
   }
 }
 
-let restTimer = 0;
+const REST_SOON_MS = 5000;
+let restBusy = false;
 function renderRest() {
-  clearInterval(restTimer);
   const session = state.active;
   const nextStep = session.planSnapshot.steps[session.stepIndex + 1];
-  const clock = text("p", "", { class: "clock", "data-testid": "rest-clock" });
-  const card = el("section", { class: "card", "data-testid": "rest-view" }, [
-    text("h2", "Vila"),
-    text("p", "Bara nästa steg visas.", { class: "muted" }),
-    text("h3", nextStep.exercise, { "data-testid": "next-exercise" }),
-    text("p", `Fas: ${phaseLabel(nextStep.phase)}. Plats: ${nextStep.location}. Utrustning: ${equipmentLabel(nextStep.equipment)}.`),
-    text("p", weightLine(nextStep)),
-    text("p", repsLine(nextStep)),
-    rirLine(nextStep),
-    nextStep.durationSeconds != null ? text("p", `Tid: ${nextStep.durationSeconds} s`) : null,
-    nextStep.alternative ? text("p", `Alternativ: ${nextStep.alternative}`, { class: "muted", "data-testid": "step-alternative" }) : null,
+  setLivePhase("rest");
+  const clock = text("p", "", { class: "rest-clock", "data-testid": "rest-clock" });
+  const fill = el("div", { class: "rest-bar-fill", "data-testid": "rest-bar" });
+  const banner = text("p", "VILA", { class: "phase-banner", "data-testid": "phase-banner" });
+  const dose = doseParts(nextStep);
+  const description = exerciseDescription(nextStep);
+  const card = el("section", { class: "live live-rest", "data-testid": "rest-view" }, [
+    banner,
     clock,
-    text("p", SIGNAL_HINT, { class: "muted", "data-testid": "signal-hint" }),
-    el("button", { class: "ghost end-early", type: "button", "data-testid": "end-early", onclick: openEndEarlyDialog }, ["Avsluta passet nu (tidsnöd)"]),
+    el("div", { class: "rest-bar" }, [fill]),
+    el("div", { class: "rest-next", "data-testid": "rest-next" }, [
+      text("p", ["Nästa", phaseLabel(nextStep.phase), setPosition(session.planSnapshot.steps, session.stepIndex + 1)].filter(Boolean).join(" · "), { class: "rest-next-label" }),
+      text("h3", nextStep.exercise, { class: "rest-next-exercise", "data-testid": "next-exercise" }),
+      text("p", dose.main, { class: "rest-next-dose", "data-testid": "next-dose" }),
+      dose.sub ? text("p", dose.sub, { class: "small" }) : null,
+      description ? text("p", description, { class: "live-desc", "data-testid": "next-description" }) : null,
+      nextStep.alternative ? text("p", `Alternativ: ${nextStep.alternative}`, { class: "small", "data-testid": "step-alternative" }) : null,
+    ]),
+    moreActions([
+      el("button", { class: "ghost end-early", type: "button", "data-testid": "end-early", onclick: openEndEarlyDialog }, ["Avsluta passet nu (tidsnöd)"]),
+    ]),
+    state.audioNote ? text("p", state.audioNote, { class: "warn small", "data-testid": "audio-note" }) : null,
   ]);
   app.append(card);
-  let restBusy = false;
-  const paint = async () => {
-    if (restBusy || !state.active || state.active.phase !== "rest") return;
+  const paint = async (token) => {
+    if (restBusy || !timers.isCurrent(token) || !state.active || state.active.phase !== "rest") return;
     restBusy = true;
     try {
-    if (!state.active || state.active.phase !== "rest") return;
-    const before = state.active.rest;
-    const decision = tickRest(before, Date.now(), { visible: document.visibilityState === "visible" });
-    clock.textContent = formatClock(decision.displayMs);
-    const changed = decision.state.deadline !== before.deadline || decision.state.signaled !== before.signaled;
-    if (changed && !decision.advance) {
-      const candidate = { ...state.active, rest: decision.state };
-      try {
-        await saveSession(candidate);
-        if (decision.beep) ringAlarm("Vilan är slut");
-      } catch {
-        state.persistError = "Kunde inte spara vilan. Timern stannar tills lagringen fungerar.";
-        showPersistBanner();
-        return;
+      const before = state.active.rest;
+      const decision = tickRest(before, Date.now(), { visible: document.visibilityState === "visible" });
+      clock.textContent = formatClock(decision.displayMs);
+      const total = before?.durationMs || 0;
+      fill.style.width = total > 0 ? `${Math.max(0, Math.min(100, (decision.displayMs / total) * 100))}%` : "0%";
+      const soon = !decision.advance && decision.displayMs <= REST_SOON_MS;
+      card.classList.toggle("rest-soon", soon);
+      banner.textContent = soon ? "GÖR DIG REDO" : "VILA";
+      const changed = decision.state.deadline !== before.deadline || decision.state.signaled !== before.signaled;
+      if (changed && !decision.advance) {
+        try {
+          await saveSession({ ...state.active, rest: decision.state });
+        } catch {
+          state.persistError = "Kunde inte spara vilan. Timern stannar tills lagringen fungerar.";
+          showPersistBanner();
+          return;
+        }
       }
-    }
-    if (decision.advance) {
-      const candidate = advancedAfterRest(state.active, decision.state, Date.now());
-      try {
-        await saveSession(candidate);
+      if (decision.advance) {
+        if (!timers.isCurrent(token)) return;
+        timers.stopAll(); // this rest is over: nothing may tick or ring for it again
+        try {
+          await saveSession(advancedAfterRest(state.active, decision.state, Date.now()));
+        } catch {
+          state.persistError = "Kunde inte gå vidare efter vilan. Steget är oförändrat.";
+          showPersistBanner();
+          render();
+          return;
+        }
         if (decision.beep) ringAlarm("Vilan är slut");
-        clearInterval(restTimer);
-      } catch {
-        state.persistError = "Kunde inte gå vidare efter vilan. Steget är oförändrat.";
-        showPersistBanner();
-        return;
+        render();
       }
-      render();
-    }
     } finally {
       restBusy = false;
     }
   };
-  paint();
-  restTimer = setInterval(paint, 200);
+  const token = timers.start("rest", (t) => paint(t), 200);
+  paint(token);
 }
 
 function doneNextLine() {
@@ -1437,25 +1466,21 @@ function renderSettings() {
 }
 
 function renderSignalSettings() {
-  const enabled = el("input", { "data-testid": "signal-enabled", type: "checkbox" });
-  enabled.checked = state.signal.enabled;
+  const mode = el("div", { class: "stack", role: "radiogroup", "data-testid": "signal-mode" }, Object.entries(SOUND_MODES).map(([value, label]) => {
+    const input = el("input", { type: "radio", name: "signal-mode", value, "data-testid": `signal-mode-${value}` });
+    input.checked = state.signal.mode === value;
+    input.addEventListener("change", () => saveSignal({ ...state.signal, mode: value }));
+    return el("label", { class: "radio" }, [input, label]);
+  }));
   const volume = el("select", { "data-testid": "signal-volume" }, Object.entries(VOLUME_LABELS).map(([value, label]) => el("option", { value }, [label])));
   volume.value = state.signal.volume;
-  const music = el("select", { "data-testid": "signal-music" }, Object.entries(MUSIC_LABELS).map(([value, label]) => el("option", { value }, [label])));
-  music.value = state.signal.music;
-  const save = () => saveSignal({ enabled: enabled.checked, volume: volume.value, music: music.value });
-  enabled.addEventListener("change", save);
-  volume.addEventListener("change", save);
-  music.addEventListener("change", save);
+  volume.addEventListener("change", () => saveSignal({ ...state.signal, volume: volume.value }));
   return el("section", { class: "card stack", "data-testid": "signal-settings" }, [
-    text("h2", "Signal när tiden är slut"),
-    text("p", "Larmet spelas som media, så Android pausar eller sänker musik från t.ex. Spotify medan det ringer. Telefonen vibrerar också. Tryck var som helst för att tysta. Volymen följer telefonens medievolym.", { class: "muted" }),
-    el("label", {}, [enabled, "Ljudsignal på"]),
-    el("label", {}, ["Volym", volume]),
-    el("label", {}, ["Musik vid larm", music]),
-    text("p", state.signal.music === "pause"
-      ? "Pausa: musiken stannar och startar oftast inte av sig själv. Tryck play i hörlurarna eller Spotify när du vill fortsätta."
-      : "Sänk: musiken går ner under larmet och kommer tillbaka av sig själv. Lättare att missa.", { class: "muted small", "data-testid": "signal-music-note" }),
+    text("h2", "Signal när vilan är slut"),
+    text("p", "Bara vilan har timer. Välj hur appen säger till. En webbsida kan inte styra Spotifys volym själv; det är Android som sänker musiken en kort stund medan pipet hörs.", { class: "muted" }),
+    mode,
+    text("p", SOUND_MODE_NOTES[state.signal.mode], { class: "muted small", "data-testid": "signal-mode-note" }),
+    soundsOn(state.signal) ? el("label", {}, ["Pipets volym (inom telefonens medievolym)", volume]) : null,
     el("button", { class: "ghost", type: "button", "data-testid": "test-signal", onclick: () => { unlockAudio(); ringAlarm("Testsignal"); } }, ["Testa signal"]),
     state.signalOk ? text("p", state.signalOk, { class: "ok", "data-testid": "signal-ok" }) : null,
   ]);

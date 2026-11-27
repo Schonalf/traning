@@ -18,10 +18,13 @@ const ALLOW = new Set([
   "lib/rotation.mjs",
   "lib/progression.mjs",
   "lib/signal.mjs",
+  "lib/timers.mjs",
+  "lib/live.mjs",
+  "lib/exercises.mjs",
 ]);
 
 const CACHE_PREFIX = `atlas-static-${encodeURIComponent(self.registration.scope)}-`;
-const CACHE = `${CACHE_PREFIX}v11`;
+const CACHE = `${CACHE_PREFIX}v12`;
 
 function scopePrefix() {
   const pathname = new URL(self.registration.scope).pathname;
@@ -47,7 +50,8 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE)
-      .then((cache) => cache.addAll([...ALLOW].map((rel) => shellUrl(rel))))
+      // cache: "reload" skips the HTTP cache, so a new version never precaches old files.
+      .then((cache) => cache.addAll([...ALLOW].map((rel) => new Request(shellUrl(rel), { cache: "reload" }))))
       .then(() => self.skipWaiting())
   );
 });

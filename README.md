@@ -98,9 +98,17 @@ Screenshots from the e2e run are written outside the repo to `/workspace/traning
 
 ## Timer signals
 
-When a rest, interval or timed set ends the app rings a generated alarm (three bursts, ~4 s) through an `<audio>` element and vibrates. On Android Chrome/Brave an audible media element takes audio focus; Chromium picks the focus type from the clip length (`media/base/media_content_type.cc`, 5 s threshold):
+Only the rest between sets has a timer, plus timed holds with no reps (planks, intervals, stretches). A set counted in reps never has a set timer, even if the plan gives it a `durationSeconds`; that value is only used to estimate how long the pass takes. `lib/timers.mjs` owns live timers: at most one runs at a time, and every render, Klar dialog, early-end dialog, settings visit and pass end stops it. A tick that was already queued when its timer stopped does nothing.
 
-- **Pausa musiken** (default): 6 s clip → persistent focus → Spotify and similar apps pause. They usually do not resume by themselves.
-- **Sänk musiken en stund**: 4.5 s clip → transient "may duck" focus → music gets quieter and returns.
+Settings → *Signal när vilan är slut* has four modes:
 
-The 5 s lead-in plays short ticks at 3-2-1 and a start tone (short clips, so music only ducks). Any tap silences a ringing alarm. Settings → *Signal när tiden är slut* has on/off, volume, music mode and **Testa signal**. The page CSP allows `media-src blob:` for the generated sounds. A web page cannot request audio focus directly, and timers in a hidden tab or behind a locked screen are throttled, so keep the app open with the screen on (the app holds a Screen Wake Lock during a pass).
+- **duck** (default): one ~1.2 s `<audio>` beep plus vibration. A web page cannot set another app's volume. Chromium asks Android for audio focus based on clip length (`media/base/media_content_type.cc`, 5 s threshold). A clip of 5 s or less gets `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`, so Android lowers the music for about a second and turns it back up by itself. The old default was a 6 s clip that took persistent focus and stopped Spotify; it is gone, and saved `music: "pause"` settings migrate to duck. The music app decides whether it ducks or pauses briefly. Either way it comes back on its own.
+- **mix**: Web Audio oscillator, no audio focus, so the music is never touched. It can be hard to hear over loud music.
+- **vibrate**: `navigator.vibrate` only. This needs Android Chrome/Brave after the first tap; iPhone Safari ignores it.
+- **off**: nothing; only the screen changes.
+
+The 5 s get-ready countdown before a timed hold only vibrates at 3-2-1, then plays one short start beep. No MediaSession metadata is set and nothing is played muted to "unlock" audio. Timers in a hidden tab or behind a locked screen are throttled, so keep the app open with the screen on (the app holds a Screen Wake Lock during a pass).
+
+## Live view
+
+The step view is green with a big **TRÄNA**. It shows the exercise name, then the dose (`8 reps × 105 kg`), then one large **KLAR** button and a short how-to line from `lib/exercises.mjs` (a step's optional `description` overrides it). Plan notes and the secondary actions (skip, abort, end early) are collapsed under *Planens anteckningar* and *Fler val*. The rest view is dark blue with a big **VILA** countdown and a preview of the next set. In the last 5 s it turns amber and says **GÖR DIG REDO**.

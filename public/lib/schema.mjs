@@ -130,6 +130,10 @@ function sanitizeStep(step, index, errors) {
     allowNull: true,
   });
   const notes = step.notes == null ? "" : stringField(step.notes, path + ".notes", errors, { required: false }) || "";
+  let description = "";
+  if (step.description != null && step.description !== "") {
+    description = (stringField(step.description, path + ".description", errors) || "").slice(0, 400);
+  }
   let alternative = null;
   if (step.alternative != null && step.alternative !== "") {
     alternative = stringField(step.alternative, path + ".alternative", errors);
@@ -163,6 +167,7 @@ function sanitizeStep(step, index, errors) {
     durationSeconds,
     restSeconds: restSeconds == null ? 0 : restSeconds,
     notes,
+    ...(description ? { description } : {}),
     alternative,
     priority,
     supersetGroup,

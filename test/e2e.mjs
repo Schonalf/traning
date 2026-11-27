@@ -28,24 +28,9 @@ try {
     args: ["--no-sandbox", "--disable-dev-shm-usage"],
   });
   try {
-    await runShellPaths(browser);
-    await runHappy(browser);
-    await runMobility(browser);
-    await runOffline(browser);
-    await runPersistAndFragment(browser);
-    await runGithubGuard(browser);
-    await runCursorGuards(browser);
-    await runWakeFallback(browser);
-    await runSignalSettings(browser);
-    await runRealAlarmMedia(browser);
-    await runAckPersistFailure(browser);
-    await runEndMarker(browser);
-    await runFetchPlanFeedback(browser);
-    await runPreviewAndEarlyEnd(browser);
-    await runNextPass(browser);
-    await runCountdown(browser);
-    await runRirAndProgression(browser);
-    await runTimerEnd(browser);
+    const runs = [runShellPaths, runHappy, runMobility, runOffline, runPersistAndFragment, runGithubGuard, runCursorGuards, runWakeFallback, runSignalSettings, runRealAlarmMedia, runAckPersistFailure, runEndMarker, runFetchPlanFeedback, runPreviewAndEarlyEnd, runNextPass, runCountdown, runRirAndProgression, runTimerEnd, runGhostBeep];
+    // ONLY=runGhostBeep npm run test:e2e runs one scenario.
+    for (const run of runs) if (!process.env.ONLY || run.name === process.env.ONLY) await run(browser);
   } finally {
     await browser.close();
   }
@@ -139,6 +124,21 @@ async function startSessionFromHome(page, id, mode = "base") {
   await page.getByTestId("confirm-start").click();
 }
 
+/** Secondary actions live under "Fler val" so they are not hit by mistake. */
+async function clickMore(page, id) {
+  // The view may re-render right after the previous action; open and retry.
+  for (let i = 0; i < 30; i += 1) {
+    await page.evaluate(() => document.querySelectorAll("[data-testid=more-actions]").forEach((d) => { d.open = true; }));
+    try {
+      await page.getByTestId(id).click({ timeout: 300 });
+      return;
+    } catch {
+      /* retry */
+    }
+  }
+  await page.getByTestId(id).click();
+}
+
 async function sessionCount(page) {
   return page.evaluate(
     () =>
@@ -207,12 +207,18 @@ async function runShellPaths(browser) {
   assert(new URL(manifest.icons[0].src, manifestHref).pathname === "/traning/icon.svg", "prefix icon");
   const moduleSrc = await page.evaluate(() => document.querySelector("script[type=module]").src);
   assert(new URL(moduleSrc).pathname === "/traning/main.mjs", "prefix module");
-  const worker = await page.evaluate(() =>
-    navigator.serviceWorker.getRegistration().then((reg) => ({
-      scope: new URL(reg.scope).pathname,
-      script: new URL(reg.active.scriptURL).pathname,
-    }))
-  );
+  // Poll: right after install the registration can briefly report no active worker.
+  let worker = null;
+  for (let i = 0; i < 50 && !worker; i += 1) {
+    worker = await page.evaluate(() =>
+      navigator.serviceWorker.getRegistration().then((reg) => (reg?.active ? {
+        scope: new URL(reg.scope).pathname,
+        script: new URL(reg.active.scriptURL).pathname,
+      } : null))
+    );
+    if (!worker) await delay(100);
+  }
+  assert(worker, "service worker becomes active");
   assert(worker.scope === "/traning/", "service worker scope is the project prefix");
   assert(worker.script === "/traning/sw.js", "prefix loads the worker");
   for (const item of paths) {
@@ -256,11 +262,11 @@ async function runHappy(browser) {
   await page.getByTestId("rest-view").waitFor();
   assert((await page.locator("h1").innerText()) === "Styrka 1 – Press och knäböj", "rest keeps the session title");
   await page.screenshot({ path: `${shots}/rest-timer.png` });
-  await page.getByText("måste anges").waitFor({ timeout: 12000 });
+  await page.waitForFunction(() => document.querySelector("[data-testid=dose-sub]")?.textContent.includes("okänd"), null, { timeout: 12000 });
   assert((await page.evaluate(() => globalThis.__beeps)) === 1, "one beep");
   const restSounds = await page.evaluate(() => globalThis.__sounds);
-  assert(restSounds.length === 1 && restSounds[0].sound === "alarm-pause" && restSounds[0].volume === 1, "rest end rings the pause alarm: " + JSON.stringify(restSounds));
-  assert((await page.evaluate(() => globalThis.__vibrations.some((p) => Array.isArray(p) && p.length > 5))), "alarm vibrates");
+  assert(restSounds.length === 1 && restSounds[0].sound === "alarm" && restSounds[0].volume === 0.65, "rest end rings the short duck beep: " + JSON.stringify(restSounds));
+  assert((await page.evaluate(() => globalThis.__vibrations.some((p) => Array.isArray(p) && p.length === 5))), "alarm vibrates");
   await delay(400);
   assert((await page.evaluate(() => globalThis.__beeps)) === 1, "no second beep");
   await page.getByTestId("klar").click();
@@ -447,7 +453,7 @@ async function runCursorGuards(browser) {
   await page.evaluate(() => {
     globalThis.__ATLAS_FORCE_PERSIST_FAIL = true;
   });
-  await page.getByTestId("skip").click();
+  await clickMore(page, "skip");
   assert((await page.getByTestId("exercise").innerText()) === "Knäböj", "failed skip stays");
   await page.evaluate(() => {
     globalThis.__ATLAS_FORCE_PERSIST_FAIL = false;
@@ -474,30 +480,45 @@ async function runSignalSettings(browser) {
   await page.goto(base);
   await page.getByTestId("nav-settings").click();
   await page.getByTestId("signal-settings").waitFor();
+  assert(await page.getByTestId("signal-mode-duck").isChecked(), "duck is the default");
   await page.getByTestId("test-signal").click();
   let sounds = await page.evaluate(() => globalThis.__sounds.map((item) => item.sound));
-  assert(sounds.includes("alarm-pause"), "Testa signal plays the alarm: " + sounds);
+  assert(sounds.join() === "alarm", "Testa signal plays the short beep once: " + sounds);
   await page.getByTestId("signal-volume").selectOption("low");
-  await page.getByTestId("signal-music").selectOption("duck");
   await page.getByTestId("signal-ok").waitFor();
   await page.getByTestId("test-signal").click();
   const last = await page.evaluate(() => globalThis.__sounds.at(-1));
-  assert(last.sound === "alarm-duck" && last.volume === 0.45, "duck alarm at low volume: " + JSON.stringify(last));
+  assert(last.sound === "alarm" && last.volume === 0.35, "low volume: " + JSON.stringify(last));
+  // Mix: Web Audio only, no <audio> element (no audio focus).
+  await page.getByTestId("signal-mode-mix").check();
+  await page.getByTestId("signal-ok").waitFor();
+  let before = await page.evaluate(() => ({ sounds: globalThis.__sounds.length, beeps: globalThis.__beeps }));
+  await page.getByTestId("test-signal").click();
+  let after = await page.evaluate(() => ({ sounds: globalThis.__sounds.length, beeps: globalThis.__beeps }));
+  assert(after.sounds === before.sounds && after.beeps - before.beeps === 4, "mix uses oscillators only: " + JSON.stringify({ before, after }));
   await page.screenshot({ path: `${shots}/signal-settings.png`, fullPage: true });
+  // Vibration only.
+  await page.getByTestId("signal-mode-vibrate").check();
+  await page.getByTestId("signal-ok").waitFor();
+  before = await page.evaluate(() => ({ beeps: globalThis.__beeps, vib: globalThis.__vibrations.length }));
+  await page.getByTestId("test-signal").click();
+  after = await page.evaluate(() => ({ beeps: globalThis.__beeps, vib: globalThis.__vibrations.length }));
+  assert(after.beeps === before.beeps && after.vib === before.vib + 1, "vibrate mode: no sound, one vibration");
   await page.reload();
   await page.getByTestId("nav-settings").click();
-  assert((await page.getByTestId("signal-music").inputValue()) === "duck", "signal setting persists");
-  await page.getByTestId("signal-enabled").uncheck();
+  assert(await page.getByTestId("signal-mode-vibrate").isChecked(), "signal setting persists");
+  await page.getByTestId("signal-mode-off").check();
   await page.getByTestId("signal-ok").waitFor();
-  const before = await page.evaluate(() => globalThis.__sounds.length);
+  before = await page.evaluate(() => ({ beeps: globalThis.__beeps, vib: globalThis.__vibrations.length }));
   await page.getByTestId("test-signal").click();
-  assert((await page.evaluate(() => globalThis.__sounds.length)) === before, "sound off plays nothing");
+  after = await page.evaluate(() => ({ beeps: globalThis.__beeps, vib: globalThis.__vibrations.length }));
+  assert(after.beeps === before.beeps && after.vib === before.vib, "off: nothing at all");
   await context.close();
 }
 
 async function runRealAlarmMedia(browser) {
-  // No fakes: the generated alarm must load under the page CSP (media-src blob:)
-  // with the durations that pick Android audio focus (pause > 5 s, duck <= 5 s).
+  // No fakes: the generated beep must load under the page CSP (media-src blob:)
+  // and stay far below the 5 s that would make Android stop the music.
   const { context, page } = await newPage(browser);
   const cspErrors = [];
   page.on("console", (msg) => { if (/media-src|URL safety|Refused to load media/i.test(msg.text())) cspErrors.push(msg.text()); });
@@ -505,18 +526,18 @@ async function runRealAlarmMedia(browser) {
   const result = await page.evaluate(async () => {
     const m = await import("./lib/signal.mjs");
     const out = {};
-    for (const mode of ["pause", "duck"]) {
-      const url = URL.createObjectURL(new Blob([m.encodeWav(m.alarmSamples(m.alarmSeconds(mode)))], { type: "audio/wav" }));
+    for (const [name, samples] of [["alarm", m.alarmSamples()], ["go", m.goSamples()]]) {
+      const url = URL.createObjectURL(new Blob([m.encodeWav(samples)], { type: "audio/wav" }));
       const audio = new Audio(url);
-      out[mode] = await new Promise((resolve) => {
+      out[name] = await new Promise((resolve) => {
         audio.onloadedmetadata = () => resolve(audio.duration);
         audio.onerror = () => resolve("error: " + (audio.error?.message || "?"));
       });
     }
     return out;
   });
-  assert(result.pause > 5 && result.pause < 7, "pause alarm loads, > 5 s: " + JSON.stringify(result));
-  assert(result.duck > 3 && result.duck <= 5, "duck alarm loads, <= 5 s: " + JSON.stringify(result));
+  assert(result.alarm > 0.8 && result.alarm <= 2, "alarm loads, short: " + JSON.stringify(result));
+  assert(result.go > 0.1 && result.go < 1, "go loads, short: " + JSON.stringify(result));
   assert(cspErrors.length === 0, "no CSP errors: " + cspErrors);
   await context.close();
 }
@@ -542,8 +563,12 @@ async function runWakeFallback(browser) {
   await page.goto(base);
   await startSessionFromHome(page, "styrka-1");
   await page.getByText("Skärmlås stöds inte").waitFor();
-  await page.getByTestId("audio-note").waitFor();
   await page.getByTestId("step-view").waitFor();
+  // A blocked beep shows a note on screen (rest end of the first set).
+  await page.getByTestId("klar").click();
+  await page.getByTestId("confirm").click();
+  await page.getByTestId("rest-view").waitFor();
+  await page.getByTestId("audio-note").waitFor({ timeout: 15000 });
   await context.close();
 }
 
@@ -624,12 +649,12 @@ async function runEndMarker(browser) {
   const { context, page } = await newPage(browser);
   await page.goto(base);
   await startSessionFromHome(page, "styrka-1");
-  await page.getByTestId("skip").click();
-  await page.getByTestId("skip").click();
+  await clickMore(page, "skip");
+  await clickMore(page, "skip");
   await page.evaluate(() => {
     globalThis.__ATLAS_FORCE_PERSIST_FAIL = true;
   });
-  await page.getByTestId("skip").click();
+  await clickMore(page, "skip");
   await page.getByText("Steget är oförändrat").waitFor();
   assert((await page.getByTestId("exercise").innerText()) === "Bänkpress");
   const blocked = await page.evaluate(() => idbMarkers());
@@ -637,7 +662,7 @@ async function runEndMarker(browser) {
   await page.evaluate(() => {
     globalThis.__ATLAS_FORCE_PERSIST_FAIL = false;
   });
-  await page.getByTestId("skip").click();
+  await clickMore(page, "skip");
   await page.getByTestId("done-view").waitFor();
   const markerId = await page.evaluate(async () => (await idbMarkers())[0].eventId);
   await page.reload();
@@ -649,7 +674,7 @@ async function runEndMarker(browser) {
   assert(marker.setEventIds.length === 0);
   assert(marker.skippedStepIds.length === 3);
   await startSessionFromHome(page, "styrka-2");
-  await page.getByTestId("abandon").click();
+  await clickMore(page, "abandon");
   const afterAbandon = await page.evaluate(async () => (await idbMarkers()).length);
   assert(afterAbandon === 1, "abandon adds no marker");
   await context.close();
@@ -729,9 +754,8 @@ async function runPreviewAndEarlyEnd(browser) {
   await page.getByTestId("confirm-start").click();
   await page.getByTestId("step-view").waitFor();
   assert((await sessionCount(page)) === 1, "start from preview creates one session");
-  await page.getByTestId("end-early").scrollIntoViewIfNeeded();
   await page.screenshot({ path: `${shots}/end-early.png` });
-  await page.getByTestId("end-early").click();
+  await clickMore(page, "end-early");
   await page.getByTestId("end-early-dialog").waitFor();
   await page.getByTestId("confirm-end-early").click();
   await page.getByTestId("done-view").waitFor();
@@ -847,7 +871,8 @@ async function runCountdown(browser) {
   const clock = page.getByTestId("duration-clock");
   const firstValue = await clock.innerText();
   assert(/^[345]$/.test(firstValue), "timed step opens with 5 s countdown: " + firstValue);
-  assert((await page.getByTestId("countdown-label").innerText()).includes("Gör dig redo"), "countdown label");
+  assert((await page.getByTestId("phase-banner").innerText()) === "GÖR DIG REDO", "get-ready banner");
+  assert((await page.evaluate(() => document.body.dataset.phase)) === "ready", "amber screen while getting ready");
   await page.screenshot({ path: `${shots}/countdown.png` });
   const seen = new Set();
   const until = Date.now() + 7000;
@@ -862,11 +887,12 @@ async function runCountdown(browser) {
   const work = await clock.innerText();
   assert(work === "00:20" || work === "00:19", "work timer starts full after countdown: " + work);
   assert((await page.getByTestId("countdown-label").innerText()) === "Tiden går", "running label");
-  const beeps = await page.evaluate(() => globalThis.__beeps);
-  assert(beeps >= 4, "pre-beeps at 3-2-1 and a start tone: " + beeps);
+  assert((await page.getByTestId("phase-banner").innerText()) === "TRÄNA", "work banner after countdown");
   const kinds = await page.evaluate(() => globalThis.__sounds.map((item) => item.sound));
-  assert(kinds.filter((k) => k === "tick").length >= 3 && kinds.includes("go"), "tick x3 + go through <audio>: " + kinds);
-  await page.getByTestId("restart-countdown").click();
+  assert(kinds.join() === "go", "3-2-1 are vibration only, one short go beep: " + kinds);
+  const ticks = await page.evaluate(() => globalThis.__vibrations.filter((p) => Array.isArray(p) && p.length === 1 && p[0] === 70).length);
+  assert(ticks >= 3, "3-2-1 vibrate: " + ticks);
+  await clickMore(page, "restart-countdown");
   await page.waitForFunction(() => ["4", "5"].includes(document.querySelector("[data-testid=duration-clock]")?.dataset.countdown), null, { timeout: 3000 });
   // Klar → next timed step also gets the countdown. Mobility/cardio has no RIR field.
   assert((await page.getByTestId("rir-line").count()) === 0, "no RIR line on mobility");
@@ -957,16 +983,17 @@ async function runTimerEnd(browser) {
   }, 150);
   // Interval: 5 s countdown + 3 s work → rest view without overtime.
   await page.getByTestId("rest-view").waitFor({ timeout: 12000 });
-  // Rest 2 s → recovery (auto) → slow calf set (stop).
+  // Rest 2 s → recovery (auto) → calf set counted in reps: no set timer at all.
   await page.waitForFunction(() => document.querySelector("[data-testid=exercise]")?.textContent === "Sittande vadpress", null, { timeout: 20000 });
-  await page.waitForFunction(() => document.querySelector("[data-testid=duration-clock]")?.dataset.ended === "true", null, { timeout: 12000 });
   clearInterval(watch);
   assert(!sawOvertime, "no overtime on intervals or recovery");
-  assert((await page.getByTestId("duration-clock").innerText()) === "00:00", "rep set timer stops at 00:00");
-  assert((await page.getByTestId("countdown-label").innerText()).includes("Tiden är slut"), "end signalled");
-  await delay(1500);
-  assert((await page.getByTestId("duration-clock").innerText()) === "00:00", "still 00:00, no overtime");
-  assert((await page.getByTestId("exercise").innerText()) === "Sittande vadpress", "rep set waits for Klar");
+  assert((await page.getByTestId("duration-clock").count()) === 0, "rep set shows no set timer");
+  assert((await page.getByTestId("countdown-label").count()) === 0, "rep set has no countdown");
+  assert((await page.getByTestId("phase-banner").innerText()) === "TRÄNA", "rep set says TRÄNA");
+  assert((await page.evaluate(() => globalThis.__atlasActiveTimer())) === null, "no timer runs during a rep set");
+  const alarmsAtCalf = await page.evaluate(() => globalThis.__sounds.length);
+  await delay(4000); // planned duration is 2 s: the old app rang here
+  assert((await page.evaluate(() => globalThis.__sounds.length)) === alarmsAtCalf, "no beep during a rep set (ghost beep)");
   const autoEvents = await page.evaluate(
     () =>
       new Promise((resolve) => {
@@ -987,11 +1014,65 @@ async function runTimerEnd(browser) {
   await page.waitForFunction(() => document.querySelector("[data-testid=duration-clock]")?.textContent.includes("Över tid"), null, { timeout: 12000 });
   assert((await page.getByTestId("timer-hint").getAttribute("data-kind")) === "overtime", "stretch keeps overtime");
   assert((await page.getByTestId("step-view").count()) === 1, "stretch stays until Klar");
-  const beeps = await page.evaluate(() => globalThis.__beeps);
+  assert((await page.evaluate(() => globalThis.__atlasActiveTimer())) === "work", "one work timer for the stretch");
   const kinds = await page.evaluate(() => globalThis.__sounds.map((item) => item.sound));
-  // Interval end, rest end, recovery end, calf end, stretch time reached.
-  assert(kinds.filter((k) => k.startsWith("alarm")).length >= 5, "one alarm per timer end: " + kinds);
-  assert(kinds.filter((k) => k === "go").length >= 4, "start tone per timed step: " + kinds);
-  assert(beeps >= 12, "countdown + end alarms: " + beeps);
+  // Interval end, rest end, recovery end, stretch time reached. Nothing for the calf set.
+  assert(kinds.filter((k) => k === "alarm").length === 4, "one alarm per timer end: " + kinds);
+  assert(kinds.filter((k) => k === "go").length === 3, "start tone per timed hold: " + kinds);
+  await context.close();
+}
+
+async function runGhostBeep(browser) {
+  // Rest timer must die with Klar dialogs, settings and early end; nothing may ring off-screen.
+  const plan = demoPlan();
+  plan.demo = true;
+  const s1 = plan.sessions.find((x) => x.id === "styrka-1");
+  s1.steps = s1.steps.slice(0, 3).map((step) => ({ ...step, restSeconds: 7, durationSeconds: 2, load: step.load ? { ...step.load, value: step.load.value ?? 60 } : null }));
+  const { context, page } = await newPage(browser, { audio: true });
+  await page.goto(`${base}/#plan=${encodeURIComponent(JSON.stringify(plan))}`);
+  await startSessionFromHome(page, "styrka-1", "full");
+  await page.getByTestId("step-view").waitFor();
+  assert((await page.evaluate(() => document.body.dataset.phase)) === "work", "green TRÄNA screen");
+  assert((await page.getByTestId("duration-clock").count()) === 0, "rep set with planned duration: no set timer");
+  // Klar dialog open longer than the planned set time: silent.
+  await page.getByTestId("klar").click();
+  await page.getByTestId("klar-dialog").waitFor();
+  await delay(3000);
+  assert((await page.evaluate(() => globalThis.__sounds.length)) === 0, "no beep behind the Klar dialog");
+  await page.getByTestId("confirm").click();
+  await page.getByTestId("rest-view").waitFor();
+  assert((await page.evaluate(() => document.body.dataset.phase)) === "rest", "blue VILA screen");
+  assert((await page.getByTestId("phase-banner").innerText()) === "VILA");
+  assert((await page.evaluate(() => globalThis.__atlasActiveTimer())) === "rest", "exactly the rest timer runs");
+  await page.screenshot({ path: `${shots}/rest-live.png` });
+  // Leave for settings during the rest: the timer stops, no beep off-screen.
+  await page.getByTestId("nav-settings").click();
+  assert((await page.evaluate(() => globalThis.__atlasActiveTimer())) === null, "settings stop the rest timer");
+  await delay(11000);
+  assert((await page.evaluate(() => globalThis.__sounds.length)) === 0, "no beep while the rest is not on screen");
+  await page.getByTestId("nav-settings").click();
+  // The rest ran out while away (> 3 s late): advance silently.
+  await page.getByTestId("step-view").waitFor();
+  await delay(500);
+  assert((await page.evaluate(() => globalThis.__sounds.length)) === 0, "stale rest end never rings");
+  // Next rest: rings exactly once when it ends on screen.
+  await page.getByTestId("klar").click();
+  await page.getByTestId("confirm").click();
+  await page.getByTestId("rest-view").waitFor();
+  await page.waitForFunction(() => document.querySelector("[data-testid=rest-view]")?.classList.contains("rest-soon"), null, { timeout: 8000 });
+  assert((await page.getByTestId("phase-banner").innerText()) === "GÖR DIG REDO", "last 5 s of rest warn in amber");
+  await page.screenshot({ path: `${shots}/rest-soon.png` });
+  await page.getByTestId("step-view").waitFor({ timeout: 12000 });
+  await delay(1500);
+  assert((await page.evaluate(() => globalThis.__sounds.map((x) => x.sound).join())) === "alarm", "one beep at rest end");
+  assert((await page.evaluate(() => globalThis.__atlasActiveTimer())) === null, "rest end leaves no timer behind");
+  await page.screenshot({ path: `${shots}/work-live.png` });
+  // Last set: the pass ends, nothing keeps running.
+  await page.getByTestId("klar").click();
+  await page.getByTestId("confirm").click();
+  await page.getByTestId("done-view").waitFor();
+  assert((await page.evaluate(() => globalThis.__atlasActiveTimer())) === null, "done view has no timer");
+  await delay(3500);
+  assert((await page.evaluate(() => globalThis.__sounds.length)) === 1, "nothing rings after the pass");
   await context.close();
 }

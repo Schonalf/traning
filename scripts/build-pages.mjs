@@ -23,6 +23,9 @@ const files = [
   "lib/rotation.mjs",
   "lib/progression.mjs",
   "lib/signal.mjs",
+  "lib/timers.mjs",
+  "lib/live.mjs",
+  "lib/exercises.mjs",
 ];
 
 await rm(docs, { recursive: true, force: true });

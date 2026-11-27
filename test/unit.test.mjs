@@ -362,7 +362,9 @@ test("backup and service worker exclude tokens", () => {
   assert.match(sw, /ALLOW/);
   assert.match(sw, /atlas-static-/);
   assert.match(sw, /startsWith\(CACHE_PREFIX\)/);
-  assert.match(sw, /CACHE_PREFIX\}v11/);
+  assert.match(sw, /CACHE_PREFIX\}v12/);
+  assert.match(sw, /cache: "reload"/);
+  for (const lib of ["timers", "live", "exercises"]) assert.match(sw, new RegExp(`"lib/${lib}\\.mjs"`));
   const html = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
   assert.match(html, /connect-src 'self' https:\/\/api\.github\.com/);
   assert.equal(html.includes("fonts.googleapis"), false);
@@ -1107,7 +1109,11 @@ test("timer kind: overtime only for stretch/mobility", () => {
   assert.equal(timerKind({ phase: "work", exercise: "Sidplanka – vänster", durationSeconds: 30 }), "auto");
   assert.equal(timerKind({ phase: "work", exercise: "Häng i stång", durationSeconds: 30 }), "auto");
   assert.equal(timerKind({ phase: "warmup", exercise: "Assault bike – lugn uppvärmning", durationSeconds: 600 }), "auto");
-  assert.equal(timerKind({ phase: "work", exercise: "Sittande vadlyft", durationSeconds: 56, load: { value: 17.5 }, reps: { min: 8, max: 12 } }), "stop");
+  // Sets counted in reps never get a set timer, even with a planned duration.
+  assert.equal(timerKind({ phase: "work", exercise: "Sittande vadlyft", durationSeconds: 56, load: { value: 17.5 }, reps: { min: 8, max: 12 } }), null);
+  assert.equal(timerKind({ phase: "warmup", exercise: "Enarms hantelrodd", durationSeconds: 48, load: { value: 12.5 }, reps: { min: 8, max: 8 } }), null);
+  // A timed carry with weight but no reps still stops at zero and waits for Klar.
+  assert.equal(timerKind({ phase: "work", exercise: "Farmarbärning", durationSeconds: 40, load: { value: 24 }, reps: null }), "stop");
   assert.equal(timerKind({ phase: "work", exercise: "Bänkpress", durationSeconds: null }), null);
 });
 
@@ -1124,16 +1130,22 @@ test("timer: non-stretch stops at 0, stretch runs into overtime", () => {
 
 import {
   DUCK_ALARM_SECONDS,
-  PAUSE_ALARM_SECONDS,
+  MAX_TRANSIENT_SECONDS,
+  MIX_NOTES,
   SAMPLE_RATE,
+  SOUND_MODES,
   alarmSamples,
-  alarmSeconds,
   encodeWav,
+  goSamples,
   normalizeSignal,
   preBeepFor,
-  preBeepSamples,
+  soundsOn,
+  vibrationOn,
   workEndIsFresh,
 } from "../public/lib/signal.mjs";
+import { createTimerHub } from "../public/lib/timers.mjs";
+import { doseParts, setPosition } from "../public/lib/live.mjs";
+import { exerciseDescription } from "../public/lib/exercises.mjs";
 
 test("rest alarm rings in a hidden tab when on time, never when stale", () => {
   const rest = startRest(1_000, 10);
@@ -1143,33 +1155,25 @@ test("rest alarm rings in a hidden tab when on time, never when stale", () => {
   assert.equal(hiddenLate.beep, false);
 });
 
-test("alarm clip lengths straddle Chromium's 5 s persistent/transient boundary", () => {
-  // > 5 s => persistent audio focus (music pauses); <= 5 s => transient duck.
-  assert.ok(PAUSE_ALARM_SECONDS > 5);
-  assert.ok(DUCK_ALARM_SECONDS <= 5);
-  assert.equal(alarmSeconds("pause"), PAUSE_ALARM_SECONDS);
-  assert.equal(alarmSeconds("duck"), DUCK_ALARM_SECONDS);
-  const pause = alarmSamples(alarmSeconds("pause"));
-  assert.ok(pause.length / SAMPLE_RATE > 5);
-  const duck = alarmSamples(alarmSeconds("duck"));
-  assert.ok(duck.length / SAMPLE_RATE <= 5);
-  assert.ok(preBeepSamples().length / SAMPLE_RATE < 1);
+test("every generated clip stays far below Chromium's 5 s persistent-focus limit", () => {
+  // > 5 s would take persistent audio focus and stop Spotify for good.
+  assert.ok(DUCK_ALARM_SECONDS <= 2);
+  assert.ok(alarmSamples().length / SAMPLE_RATE <= DUCK_ALARM_SECONDS + 0.01);
+  assert.ok(alarmSamples().length / SAMPLE_RATE < MAX_TRANSIENT_SECONDS);
+  assert.ok(goSamples().length / SAMPLE_RATE < 1);
+  for (const notes of Object.values(MIX_NOTES)) for (const [, at, dur] of notes) assert.ok(at + dur < 2);
 });
 
-test("alarm is loud and repeats three times", () => {
+test("alarm is a short double bi-bu with a gap", () => {
   const s = alarmSamples();
-  let peak = 0;
-  for (const v of s) peak = Math.max(peak, Math.abs(v));
-  assert.ok(peak > 0.85, `peak ${peak}`);
   const loudAt = (sec) => {
     const i = Math.floor(sec * SAMPLE_RATE);
     let m = 0;
-    for (let k = i; k < i + 400; k += 1) m = Math.max(m, Math.abs(s[k]));
+    for (let k = i; k < i + 300; k += 1) m = Math.max(m, Math.abs(s[k] || 0));
     return m;
   };
-  assert.ok(loudAt(0.05) > 0.5 && loudAt(1.35) > 0.5 && loudAt(2.65) > 0.5);
-  assert.ok(loudAt(1.1) < 0.01, "gap between bursts");
-  assert.ok(loudAt(5) < 0.01, "silent tail only pads duration");
+  assert.ok(loudAt(0.05) > 0.5 && loudAt(0.3) > 0.5 && loudAt(0.65) > 0.5 && loudAt(0.9) > 0.5);
+  assert.ok(loudAt(0.47) < 0.01, "gap between pairs");
 });
 
 test("wav encoding has a valid header and length", () => {
@@ -1183,10 +1187,18 @@ test("wav encoding has a valid header and length", () => {
   assert.equal(v.getInt16(48, true), -0x8000);
 });
 
-test("signal settings normalize and pre-beeps only on 3-2-1", () => {
-  assert.deepEqual(normalizeSignal(undefined), { enabled: true, volume: "high", music: "pause" });
-  assert.deepEqual(normalizeSignal({ enabled: false, volume: "low", music: "duck" }), { enabled: false, volume: "low", music: "duck" });
-  assert.deepEqual(normalizeSignal({ volume: "loud", music: "x" }), { enabled: true, volume: "high", music: "pause" });
+test("signal settings: duck by default, old 'pause' setting migrates away", () => {
+  assert.deepEqual(normalizeSignal(undefined), { mode: "duck", volume: "medium" });
+  assert.deepEqual(normalizeSignal({ enabled: true, volume: "high", music: "pause" }), { mode: "duck", volume: "high" });
+  assert.deepEqual(normalizeSignal({ enabled: false, volume: "low", music: "duck" }), { mode: "off", volume: "low" });
+  assert.deepEqual(normalizeSignal({ mode: "vibrate", volume: "loud" }), { mode: "vibrate", volume: "medium" });
+  assert.deepEqual(normalizeSignal({ mode: "pause" }), { mode: "duck", volume: "medium" });
+  assert.deepEqual(Object.keys(SOUND_MODES), ["duck", "mix", "vibrate", "off"]);
+  assert.equal(soundsOn({ mode: "duck" }), true);
+  assert.equal(soundsOn({ mode: "mix" }), true);
+  assert.equal(soundsOn({ mode: "vibrate" }), false);
+  assert.equal(vibrationOn({ mode: "vibrate" }), true);
+  assert.equal(vibrationOn({ mode: "off" }), false);
   assert.deepEqual([5, 4, 3, 2, 1, 0].map(preBeepFor), [false, false, true, true, true, false]);
 });
 
@@ -1195,4 +1207,102 @@ test("work-timer alarm is skipped when stale", () => {
   assert.equal(workEndIsFresh(-2), true);
   assert.equal(workEndIsFresh(-10), false);
   assert.equal(workEndIsFresh(5), false);
+});
+
+// ---- Timer lifecycle: exactly one live timer ----
+function fakeClock() {
+  let next = 1;
+  const intervals = new Map();
+  return {
+    intervals,
+    setInterval(fn, ms) { const id = next++; intervals.set(id, { fn, ms }); return id; },
+    clearInterval(id) { intervals.delete(id); },
+    tick() { for (const { fn } of [...intervals.values()]) fn(); },
+  };
+}
+
+test("timer hub: starting a timer stops the previous one", () => {
+  const clock = fakeClock();
+  const hub = createTimerHub(clock);
+  const calls = [];
+  hub.start("rest", () => calls.push("rest"), 200);
+  hub.start("work", () => calls.push("work"), 100);
+  assert.equal(clock.intervals.size, 1, "only one interval exists");
+  assert.equal(hub.active(), "work");
+  clock.tick();
+  assert.deepEqual(calls, ["work"]);
+});
+
+test("timer hub: stopAll clears everything and stale callbacks never fire", () => {
+  const clock = fakeClock();
+  const hub = createTimerHub(clock);
+  let fired = 0;
+  const token = hub.start("rest", () => { fired += 1; }, 200);
+  const stale = [...clock.intervals.values()][0].fn;
+  assert.equal(hub.isCurrent(token), true);
+  hub.stopAll();
+  assert.equal(clock.intervals.size, 0);
+  assert.equal(hub.active(), null);
+  assert.equal(hub.isCurrent(token), false, "an in-flight callback sees it was stopped");
+  stale(); // a tick that was already queued when the timer was stopped
+  assert.equal(fired, 0, "queued tick after stop does nothing");
+  hub.stopAll();
+  assert.equal(clock.intervals.size, 0, "stopAll twice is safe");
+});
+
+test("timer hub: a token from an older timer is not current after a restart", () => {
+  const clock = fakeClock();
+  const hub = createTimerHub(clock);
+  const a = hub.start("rest", () => {}, 200);
+  const b = hub.start("rest", () => {}, 200);
+  assert.equal(hub.isCurrent(a), false);
+  assert.equal(hub.isCurrent(b), true);
+});
+
+test("rep sets with a planned duration start at once, no 5 s countdown", () => {
+  const repSet = { phase: "work", exercise: "Sittande vadlyft", durationSeconds: 56, load: { value: 17.5 }, reps: { min: 8, max: 12 } };
+  const plank = { phase: "work", exercise: "Sidplanka – vänster", durationSeconds: 30, load: null, reps: null };
+  assert.equal(stepStartTime(repSet, 1000), 1000);
+  assert.equal(countdownLeft({ stepStartedAt: 6000 }, repSet, 1000), 0);
+  assert.equal(stepStartTime(plank, 1000), 6000);
+  assert.equal(countdownLeft({ stepStartedAt: 6000 }, plank, 1000), 5);
+  assert.equal(workSecondsLeft({ stepStartedAt: 0 }, repSet, 100_000), null, "no set timer at all");
+});
+
+test("live dose line: reps × weight, big and simple", () => {
+  assert.deepEqual(doseParts({ reps: { min: 8, max: 10, target: 8 }, load: { value: 105, mode: "total" }, side: "both" }), { main: "8 reps × 105 kg", sub: "spann 8–10 · totalt" });
+  assert.deepEqual(doseParts({ reps: { min: 8, max: 8, target: 8 }, load: { value: 17.5, mode: "per_hand" }, side: "left" }), { main: "8 reps × 17,5 kg", sub: "per hand · vänster" });
+  assert.deepEqual(doseParts({ reps: { min: 5, max: 5, target: 5 }, load: null, side: "none" }), { main: "5 reps", sub: "" });
+  assert.equal(doseParts({ reps: null, load: null, durationSeconds: 150 }).main, "2 min 30 s");
+  assert.match(doseParts({ reps: { min: 8, max: 8, target: 8 }, load: { value: null, mode: "total" } }).sub, /okänd/);
+});
+
+test("set position counts sets of the same exercise, warmups apart", () => {
+  const steps = [
+    { exercise: "Benpress", phase: "warmup" },
+    { exercise: "Benpress", phase: "work" },
+    { exercise: "Dips", phase: "work" },
+    { exercise: "Benpress", phase: "work" },
+  ];
+  assert.equal(setPosition(steps, 0), "");
+  assert.equal(setPosition(steps, 1), "Set 1 av 2");
+  assert.equal(setPosition(steps, 3), "Set 2 av 2");
+  assert.equal(setPosition(steps, 2), "Ett set");
+});
+
+test("exercise description: plan text wins, else a short built-in how-to", () => {
+  assert.equal(exerciseDescription({ exercise: "Rumänsk marklyft", description: "Egen text." }), "Egen text.");
+  assert.match(exerciseDescription({ exercise: "Rumänsk marklyft" }), /Höftfällning/);
+  assert.match(exerciseDescription({ exercise: "Sittande vadlyft, hantel, ett ben – vänster" }), /hälen/);
+  assert.match(exerciseDescription({ exercise: "Latsdrag" }), /bröstet/);
+  assert.equal(exerciseDescription({ exercise: "Okänd övning xyz" }), "");
+});
+
+test("plan schema keeps an optional step description", () => {
+  const plan = demoPlan();
+  plan.sessions[0].steps[0].description = "  Kort beskrivning.  ";
+  const checked = validatePlan(plan);
+  assert.equal(checked.ok, true);
+  assert.equal(checked.plan.sessions[0].steps[0].description, "Kort beskrivning.");
+  assert.equal("description" in checked.plan.sessions[0].steps[1], false);
 });

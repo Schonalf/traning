@@ -118,14 +118,14 @@ export function sessionCompletedEvent({ session, events, nowIso, eventId }) {
 /** Lead-in before a timed work step (holds, intervals, mobility timers). */
 export const COUNTDOWN_MS = 5000;
 
-/** Start time for a step: timed steps start after a 5 s countdown, others at once. */
+/** Start time for a step: timed holds start after a 5 s countdown, others at once. */
 export function stepStartTime(step, now) {
-  return step && step.durationSeconds != null ? now + COUNTDOWN_MS : now;
+  return timerKind(step) ? now + COUNTDOWN_MS : now;
 }
 
 /** Whole seconds left of the lead-in countdown (5…1), or 0 when the work timer runs. */
 export function countdownLeft(session, step, now) {
-  if (!session || !step || step.durationSeconds == null || typeof session.stepStartedAt !== "number") return 0;
+  if (!session || !timerKind(step) || typeof session.stepStartedAt !== "number") return 0;
   const ms = session.stepStartedAt - now;
   if (ms <= 0) return 0;
   return Math.min(Math.ceil(COUNTDOWN_MS / 1000), Math.ceil(ms / 1000));
@@ -138,11 +138,15 @@ const STRETCH_RE = /rörlighet|stretch|töj/i;
  * - "overtime": stretch/mobility holds may run past zero ("Över tid") until Klar.
  * - "auto": timed work without weight or reps (intervals, 4×4 parts, hangs, planks,
  *   easy warmups) stops at zero, signals and saves itself, then moves on.
- * - "stop": timed sets that need reps/weight stop at 00:00 and wait for Klar.
- * - null: no timer.
+ * - "stop": timed holds with a weight but no reps (carries) stop at 00:00 and
+ *   wait for Klar so the weight can be confirmed.
+ * - null: no timer. Every set counted in reps has no set timer, even when the
+ *   plan carries a durationSeconds (that is only a time estimate for the pass).
+ *   Only the rest between sets is timed.
  */
 export function timerKind(step) {
   if (!step || step.durationSeconds == null) return null;
+  if (step.reps) return null;
   if (step.phase === "mobility" || STRETCH_RE.test(String(step.exercise || ""))) return "overtime";
   if (!step.load && !step.reps) return "auto";
   return "stop";
@@ -150,7 +154,7 @@ export function timerKind(step) {
 
 /** Seconds of work left (never below 0 unless overtime is allowed). */
 export function workSecondsLeft(session, step, now) {
-  if (!step || step.durationSeconds == null || typeof session?.stepStartedAt !== "number") return null;
+  if (!timerKind(step) || typeof session?.stepStartedAt !== "number") return null;
   const elapsed = now < session.stepStartedAt ? 0 : Math.floor((now - session.stepStartedAt) / 1000);
   const left = step.durationSeconds - Math.min(7200, elapsed);
   return timerKind(step) === "overtime" ? left : Math.max(0, left);
