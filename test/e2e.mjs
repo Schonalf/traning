@@ -1084,6 +1084,7 @@ async function runGymToggle(browser) {
   await page.getByTestId("gym-toggle").waitFor();
   assert((await page.getByTestId("gym-jobbgym").getAttribute("aria-pressed")) === "true", "jobbgym default");
   await page.getByTestId("gym-hemma").click();
+  await page.waitForFunction(() => document.querySelector("[data-testid=gym-hemma]")?.getAttribute("aria-pressed") === "true", null, { timeout: 3000 });
   assert((await page.getByTestId("gym-hemma").getAttribute("aria-pressed")) === "true", "hemma selected");
   const meta = await page.locator("[data-testid^=start-] .muted").first().innerText();
   assert(meta.toLowerCase().includes("hemma") || meta.toLowerCase().includes("atc"), "list shows home gym: " + meta);
@@ -1172,6 +1173,12 @@ async function runAtcVariant(browser) {
     { ...stepBase, id: "lat", exercise: "Latsdrag", equipment: "lat", load: { unit: "kg", mode: "stack", value: 66 }, reps: { min: 8, max: 10, target: 8 } },
     { ...stepBase, id: "dp", exercise: "Hantelpress", equipment: "dumbbell", load: { unit: "kg", mode: "per_hand", value: 30 }, reps: { min: 8, max: 10, target: 8 } },
   ];
+  const k = plan.sessions.find((x) => x.id === "kondition");
+  const kBase = { location: "jobbgym", side: "both", restSeconds: 0, priority: 1, equipment: "bodyweight", load: null, durationSeconds: 20 };
+  k.steps = [
+    { ...kBase, id: "k-hard-1", phase: "cardio", exercise: "Assault bike – hård intervall 1/4" },
+    { ...kBase, id: "k-easy-1", phase: "recovery", exercise: "Assault bike – lugnt mellan intervall 1 och 2" },
+  ];
   const equipment = {
     schemaVersion: 1,
     id: "fixture",
@@ -1185,6 +1192,15 @@ async function runAtcVariant(browser) {
         lat: {
           exercise: "Chins", equipment: "bodyweight", load: null, loadGroup: "Chins@hemma",
           reserve: { group: "p", exercise: "Enarms hantelrodd, lat-ersättning", label: "Enarms hantelrodd", when: "Ingen chinsstång?", equipment: "dumbbell", load: { unit: "kg", mode: "per_hand", value: 17.5 }, notes: "Eget ankare." },
+        },
+        "k-hard-1": {
+          exercise: "Roddmaskin – hård intervall 1/4", equipment: "bodyweight", load: null, loadGroup: "Roddmaskin – hård intervall 1/4@hemma",
+          notes: "Roddmaskin, samma 4×4. Jämnt hårt RPE 8–9. Spänn fötterna rejält i remmarna (lyftarskor).",
+          reserve: { group: "atc-cykel", exercise: "Träningscykel – hård intervall 1/4", label: "Träningscykel", when: "Föredrar cykel?", equipment: "bodyweight", load: null, notes: "Eget ankare." },
+        },
+        "k-easy-1": {
+          exercise: "Roddmaskin – lugnt mellan intervall 1 och 2", equipment: "bodyweight", load: null, loadGroup: "Roddmaskin – lugnt mellan intervall 1 och 2@hemma",
+          reserve: { group: "atc-cykel", exercise: "Träningscykel – lugnt mellan intervall 1 och 2", label: "Träningscykel", when: "Föredrar cykel?", equipment: "bodyweight", load: null, notes: "Eget ankare." },
         },
       },
     },
@@ -1241,6 +1257,18 @@ async function runAtcVariant(browser) {
   assert((await page.getByTestId("gym-hemma").getAttribute("aria-pressed")) === "true", "but is still preselected");
   assert((await page.getByTestId("gym-stale").innerText()).includes("ATC Nacka"), "stale note names the last gym");
   await page.screenshot({ path: `${shots}/atc-home.png` });
+
+  // K on ATC: rower primary, training bike reserve, no treadmill.
+  await page.getByTestId("start-kondition").click();
+  await page.getByTestId("preview-view").waitFor();
+  const kPreview = await page.getByTestId("preview-view").innerText();
+  const kSwaps = await page.getByTestId("gym-swaps").innerText();
+  assert(kSwaps.includes("Assault bike → Roddmaskin (reserv: Träningscykel)"), "K swap: " + kSwaps);
+  assert(!/löpband/i.test(kPreview), "no treadmill in ATC K preview: " + kPreview);
+  assert(kPreview.includes("Roddmaskin"), "rower is the live K plan");
+  await page.screenshot({ path: `${shots}/atc-k-preview.png` });
+  await page.getByTestId("preview-back").click();
+  await page.getByTestId("gym-toggle").waitFor();
 
   // Preview repeats the choice before Start and lists the swaps.
   await page.getByTestId("start-styrka-1").click();

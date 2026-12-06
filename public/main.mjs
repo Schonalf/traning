@@ -58,7 +58,7 @@ const state = {
   equipment: null,
 };
 
-const APP_VERSION = "2026-12-06-atc-gymval";
+const APP_VERSION = "2026-12-06-atc-k-rodd";
 
 /** Exactly one live timer (rest or timed hold) at a time. */
 const timers = createTimerHub();

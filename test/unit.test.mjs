@@ -362,7 +362,7 @@ test("backup and service worker exclude tokens", () => {
   assert.match(sw, /ALLOW/);
   assert.match(sw, /atlas-static-/);
   assert.match(sw, /startsWith\(CACHE_PREFIX\)/);
-  assert.match(sw, /CACHE_PREFIX\}v15/);
+  assert.match(sw, /CACHE_PREFIX\}v16/);
   assert.match(sw, /cache: "reload"/);
   assert.match(sw, /lib\/gym\.mjs/);
   for (const lib of ["timers", "live", "exercises"]) assert.match(sw, new RegExp(`"lib/${lib}\\.mjs"`));
@@ -1623,7 +1623,7 @@ test("ATC variant of the real plan validates, covers every S pass and K, and kee
     assert.equal(estimatedMinutes(sessionEstimates(adapted.sessions[0]).baseSeconds) <= 36, true);
   }
   const atc = adaptPlan(plan, "hemma", eq.equipment);
-  const banned = /^(Benpress|Latsdrag|Kabelflyes|Dips|Assault bike|Sittande vadpress)/;
+  const banned = /^(Benpress|Latsdrag|Kabelflyes|Dips|Assault bike|Löpband|Sittande vadpress)/;
   for (const session of atc.sessions) {
     for (const step of session.steps) {
       assert.equal(banned.test(step.exercise), false, `${session.id}/${step.id} still uses jobbgym-only equipment: ${step.exercise}`);
@@ -1639,7 +1639,13 @@ test("ATC variant of the real plan validates, covers every S pass and K, and kee
   const chins = atc.sessions.find((s) => s.id === "S2").steps.filter((s) => s.exercise === "Chins");
   assert.ok(chins.length >= 3 && chins.every((s) => s.reserve && s.reserve.group === "atc-pull"));
   const k = atc.sessions.find((s) => s.id === "K");
-  assert.ok(k.steps.filter((s) => /^Löpband/.test(s.exercise)).length === 8 && k.steps.filter((s) => s.reserve?.group === "atc-bike").length === 8);
+  const kCardio = k.steps.filter((s) => s.phase !== "mobility");
+  assert.equal(kCardio.length, 8);
+  assert.ok(kCardio.every((s) => /^Roddmaskin/.test(s.exercise)), "K primary is the rower: " + kCardio.map((s) => s.exercise).join(", "));
+  assert.ok(kCardio.every((s) => s.reserve?.group === "atc-cykel" && /^Träningscykel/.test(s.reserve.exercise)));
+  assert.ok(k.steps.every((s) => !/Löpband|Assault bike/.test(s.exercise)), "no treadmill or assault bike as ATC K primary");
+  assert.ok(kCardio.every((s) => /Spänn fötterna rejält i remmarna/.test(s.notes)));
+  assert.ok(kCardio.filter((s) => s.phase === "cardio").every((s) => /RPE 8–9/.test(s.notes) && /puls\/RPE/.test(s.notes)));
   const jobbLegPress = adaptPlan(plan, "jobbgym", eq.equipment).sessions.find((s) => s.id === "S1").steps.find((s) => s.id === "s1-legpress-work-1");
   assert.equal(jobbLegPress.exercise, "Benpress");
   assert.equal(jobbLegPress.load.value, 100, "benpress progression stays separate");
