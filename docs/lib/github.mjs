@@ -204,6 +204,7 @@ const TRANSPORT_KEYS = [
   "planId",
   "sessionType",
   "planDemo",
+  "gymId",
   "completedAt",
   "outcome",
   "setEventIds",
@@ -414,6 +415,7 @@ export async function fetchCompletedMarkers(fetchImpl, { target, token, known = 
         sessionTitle: String(m.sessionTitle || ""),
         completedAt: String(m.completedAt || ""),
         planDemo: Boolean(m.planDemo),
+        gymId: String(m.gymId || ""),
         outcome: String(m.outcome || ""),
         setCount: Array.isArray(m.setEventIds) ? m.setEventIds.length : 0,
       };

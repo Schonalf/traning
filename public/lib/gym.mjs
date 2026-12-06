@@ -6,9 +6,10 @@
 export const GYM_IDS = ["jobbgym", "hemma"];
 export const DEFAULT_GYM_ID = "jobbgym";
 
+/** ids stay "jobbgym" and "hemma" (stored in events and settings); "hemma" is ATC Nacka. */
 export const GYM_OPTIONS = [
-  { id: "jobbgym", label: "Jobbgymmet", shortLabel: "Jobb" },
-  { id: "hemma", label: "Hemmagym (ATC)", shortLabel: "Hemma" },
+  { id: "jobbgym", label: "Jobbgymmet", shortLabel: "Jobb", sub: "Benpress, latsdrag, vadmaskin" },
+  { id: "hemma", label: "ATC Nacka", shortLabel: "ATC", sub: "Hantlar, rack, chins, goblet" },
 ];
 
 export function normalizeGymId(value) {
@@ -117,4 +118,51 @@ export function sameLoadGroup(step, event) {
   if (prescribed.exercise && prescribed.exercise !== step.exercise) return false;
   if (prescribed.location && prescribed.location !== step.location) return false;
   return true;
+}
+
+/** A remembered gym choice is trusted for the same calendar day only; after that the picker asks again. */
+export function gymChoiceStale(chosenAt, now = Date.now()) {
+  if (typeof chosenAt !== "number" || !Number.isFinite(chosenAt)) return true;
+  const a = new Date(chosenAt);
+  const b = new Date(now);
+  return a.getFullYear() !== b.getFullYear() || a.getMonth() !== b.getMonth() || a.getDate() !== b.getDate();
+}
+
+/** "Sittande vadpress, ett ben – vänster" -> "Sittande vadpress"; "Assault bike – hård intervall 1/4" -> "Assault bike". */
+function shortName(name) {
+  return String(name || "").split(" – ")[0].replace(/, ett ben$/, "");
+}
+
+/**
+ * What changes versus the plan at this gym: one line per distinct swap, in plan order.
+ * `raw` is the plan catalog, `adapted` the same catalog after adaptCatalog, `stepIds` limits it to the chosen mode.
+ * Returns [{ from, to, reserve }]; reserve is the label of the one-tap fallback, if any.
+ */
+export function gymSwapSummary(raw, adapted, stepIds = null) {
+  const wanted = stepIds ? new Set(stepIds) : null;
+  const rawById = new Map((raw?.steps || []).map((step) => [step.id, step]));
+  const seen = new Set();
+  const out = [];
+  for (const step of adapted?.steps || []) {
+    if (wanted && !wanted.has(step.id)) continue;
+    const before = rawById.get(step.id);
+    if (!before || before.exercise === step.exercise) continue;
+    const from = shortName(before.exercise);
+    const to = shortName(step.exercise);
+    const key = `${from}>${to}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ from, to, reserve: step.reserve ? reserveLabel(step.reserve) : "" });
+  }
+  return out;
+}
+
+/** Button text name: left/right and interval numbering are dropped ("Assault bike – hård intervall 1/4" -> "Assault bike"). */
+export function plainName(name) {
+  return String(name || "").replace(/ – (vänster|höger)$/, "").replace(/ – .*intervall.*$/, "");
+}
+
+export function reserveLabel(reserve) {
+  if (!reserve) return "";
+  return reserve.label ? String(reserve.label) : plainName(reserve.exercise);
 }

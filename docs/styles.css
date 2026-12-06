@@ -275,8 +275,17 @@ label.radio { flex-direction: row; align-items: center; gap: 0.6rem; font-size: 
 label.radio input { width: 1.3rem; height: 1.3rem; }
 .live-rest.rest-soon .phase-banner, body[data-phase="ready"] .phase-banner { font-size: 2.1rem; letter-spacing: 0.04em; }
 .gym-toggle-card { margin: 0.6rem 0 0.8rem; }
-.gym-heading { font-weight: 700; margin: 0 0 0.2rem; }
+.gym-toggle-card[data-stale="true"] { border: 2px solid var(--warn); }
+.gym-heading { font-weight: 800; font-size: 1.15rem; margin: 0 0 0.2rem; }
 .gym-toggle { margin-top: 0.2rem; }
+.gym-toggle .gym-choice { display: flex; flex-direction: column; justify-content: center; gap: 0.2rem; min-height: 4.6rem; padding: 0.6rem 0.4rem; }
+.gym-choice-name { font-size: 1.25rem; }
+.gym-choice-sub { font-size: 0.8rem; font-weight: 400; opacity: 0.85; }
+.gym-banner { font-size: 1.3rem; font-weight: 800; margin: 0.4rem 0; }
+.gym-swaps { margin: 0.2rem 0 0.6rem; }
+.gym-swaps-title { font-weight: 700; margin: 0; }
+.gym-swaps ul { margin: 0.2rem 0; padding-left: 1.2rem; }
+.gym-swaps li { margin: 0.1rem 0; }
 
 .reserve-btn { width: 100%; font-size: 0.95rem; margin: 0.3rem 0; }
 .live-rest .reserve-btn { color: #fff; border-color: #4d7294; }

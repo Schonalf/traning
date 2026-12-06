@@ -150,7 +150,17 @@ function sanitizeStep(step, index, errors) {
         fail(errors, rp + ".load.value", "ogiltig vikt för utrustningen");
       }
       const rNotes = r.notes == null ? "" : stringField(r.notes, rp + ".notes", errors, { required: false }) || "";
-      reserve = { group: group || "", exercise: rExercise || "", equipment: rEquipment || "other", load: rLoad, notes: rNotes };
+      const rLabel = r.label == null ? "" : String(stringField(r.label, rp + ".label", errors, { required: false }) || "").slice(0, 60);
+      const rWhen = r.when == null ? "" : String(stringField(r.when, rp + ".when", errors, { required: false }) || "").slice(0, 60);
+      reserve = {
+        group: group || "",
+        exercise: rExercise || "",
+        equipment: rEquipment || "other",
+        load: rLoad,
+        notes: rNotes,
+        ...(rLabel ? { label: rLabel } : {}),
+        ...(rWhen ? { when: rWhen } : {}),
+      };
     }
   }
   let alternative = null;

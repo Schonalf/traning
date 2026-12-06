@@ -96,6 +96,7 @@ export function sessionCompletedEvent({ session, events, nowIso, eventId }) {
     planId: session.planId || "",
     sessionType: session.sessionType || "",
     planDemo: Boolean(session.planDemo),
+    ...(session.gymId ? { gymId: String(session.gymId) } : {}),
     completedAt: nowIso,
     outcome: skippedStepIds.length > 0 || setEventIds.length === 0 || unperformed.length > 0 ? "completed_with_skips" : "completed",
     setEventIds,

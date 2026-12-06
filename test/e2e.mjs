@@ -28,7 +28,7 @@ try {
     args: ["--no-sandbox", "--disable-dev-shm-usage"],
   });
   try {
-    const runs = [runShellPaths, runHappy, runMobility, runOffline, runPersistAndFragment, runGithubGuard, runCursorGuards, runWakeFallback, runSignalSettings, runRealAlarmMedia, runAckPersistFailure, runEndMarker, runFetchPlanFeedback, runPreviewAndEarlyEnd, runGymToggle, runNextPass, runCountdown, runRirAndProgression, runTimerEnd, runGhostBeep, runReserveAndLat];
+    const runs = [runShellPaths, runHappy, runMobility, runOffline, runPersistAndFragment, runGithubGuard, runCursorGuards, runWakeFallback, runSignalSettings, runRealAlarmMedia, runAckPersistFailure, runEndMarker, runFetchPlanFeedback, runPreviewAndEarlyEnd, runGymToggle, runNextPass, runCountdown, runRirAndProgression, runTimerEnd, runGhostBeep, runReserveAndLat, runAtcVariant];
     // ONLY=runGhostBeep npm run test:e2e runs one scenario.
     for (const run of runs) if (!process.env.ONLY || run.name === process.env.ONLY) await run(browser);
   } finally {
@@ -1157,5 +1157,145 @@ async function runReserveAndLat(browser) {
   assert(by["m-l"].prescribed.loadGroup.startsWith("Sittande vadlyft, hantel"), "reserve has its own load group: " + by["m-l"].prescribed.loadGroup);
   assert(by["m-r"].prescribed.exercise === "Sittande vadpress, ett ben – höger" && by["m-r"].actual.weightKg === 21.25, "machine logs any plate weight");
   assert(by["lat-73"].actual.weightKg === 73 && by["lat-73"].prescribed.load.value === 66, "lat logs 73 while the plan still says 66");
+  await context.close();
+}
+
+
+/** Gym picked before the pass: remembered, shown before Start, ATC swaps with reserves, logged on the pass. */
+async function runAtcVariant(browser) {
+  const plan = demoPlan();
+  plan.demo = false;
+  const s1 = plan.sessions.find((x) => x.id === "styrka-1");
+  const stepBase = { phase: "work", location: "jobbgym", side: "both", restSeconds: 1, priority: 1 };
+  s1.steps = [
+    { ...stepBase, id: "lp", exercise: "Benpress", equipment: "machine", load: { unit: "kg", mode: "total", value: 100 }, reps: { min: 10, max: 12, target: 10 } },
+    { ...stepBase, id: "lat", exercise: "Latsdrag", equipment: "lat", load: { unit: "kg", mode: "stack", value: 66 }, reps: { min: 8, max: 10, target: 8 } },
+    { ...stepBase, id: "dp", exercise: "Hantelpress", equipment: "dumbbell", load: { unit: "kg", mode: "per_hand", value: 30 }, reps: { min: 8, max: 10, target: 8 } },
+  ];
+  const equipment = {
+    schemaVersion: 1,
+    id: "fixture",
+    gyms: [{ id: "jobbgym" }, { id: "hemma" }],
+    adaptations: {
+      hemma: {
+        lp: {
+          exercise: "Goblet-böj", equipment: "other", load: { unit: "kg", mode: "total", value: 32 }, loadGroup: "Goblet-böj@hemma",
+          reserve: { group: "g", exercise: "Goblet-böj, hantel", label: "Goblet med hantel", when: "Ingen kettlebell?", equipment: "dumbbell", load: { unit: "kg", mode: "total", value: 30 }, notes: "Eget ankare." },
+        },
+        lat: {
+          exercise: "Chins", equipment: "bodyweight", load: null, loadGroup: "Chins@hemma",
+          reserve: { group: "p", exercise: "Enarms hantelrodd, lat-ersättning", label: "Enarms hantelrodd", when: "Ingen chinsstång?", equipment: "dumbbell", load: { unit: "kg", mode: "per_hand", value: 17.5 }, notes: "Eget ankare." },
+        },
+      },
+    },
+  };
+  const { context, page } = await newPage(browser);
+  await page.route("https://api.github.com/**", async (route) => {
+    const url = route.request().url();
+    const body = url.includes("/contents/plans/current.json") ? plan : url.includes("/contents/plans/equipment.json") ? equipment : null;
+    if (!body) {
+      await route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ message: "Not Found" }) });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ content: Buffer.from(JSON.stringify(body), "utf8").toString("base64"), sha: "x" }) });
+  });
+  await page.goto(base);
+  await page.getByTestId("nav-settings").click();
+  await page.getByTestId("owner").fill("demo-owner");
+  await page.getByTestId("repo").fill("training-data");
+  await page.getByTestId("branch").fill("main");
+  await page.getByTestId("token").fill(token);
+  await page.getByTestId("save-settings").click();
+  await page.getByTestId("fetch-plan").click();
+  await page.getByTestId("settings-ok").waitFor();
+  await page.getByTestId("nav-settings").click();
+
+  // Home: a never-confirmed choice asks for a tap; one tap confirms and is remembered.
+  await page.getByTestId("gym-toggle").waitFor();
+  assert((await page.getByTestId("gym-toggle").getAttribute("data-stale")) === "true", "first start asks which gym");
+  assert((await page.getByTestId("gym-hemma").innerText()).includes("ATC Nacka"), "ATC Nacka button");
+  const box = await page.getByTestId("gym-hemma").boundingBox();
+  assert(box.height >= 60 && box.width >= 120, `big tap target: ${JSON.stringify(box)}`);
+  await page.getByTestId("gym-hemma").click();
+  await page.waitForFunction(() => document.querySelector("[data-testid=gym-toggle]")?.dataset.stale === "false", null, { timeout: 3000 }).catch(() => {});
+  assert((await page.getByTestId("gym-toggle").getAttribute("data-stale")) === "false", "a tap confirms the gym today");
+  await page.reload();
+  await page.getByTestId("gym-toggle").waitFor();
+  assert((await page.getByTestId("gym-hemma").getAttribute("aria-pressed")) === "true", "last choice remembered");
+  assert((await page.getByTestId("gym-toggle").getAttribute("data-stale")) === "false", "same-day choice stays confirmed");
+  // A choice from yesterday is remembered but must be confirmed again.
+  await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        const request = indexedDB.open("atlas-training-guided");
+        request.onsuccess = () => {
+          const tx = request.result.transaction("settings", "readwrite");
+          tx.objectStore("settings").put({ id: "gym", value: "hemma", chosenAt: Date.now() - 26 * 3600_000 });
+          tx.oncomplete = () => resolve();
+        };
+      })
+  );
+  await page.reload();
+  await page.getByTestId("gym-toggle").waitFor();
+  assert((await page.getByTestId("gym-toggle").getAttribute("data-stale")) === "true", "old choice asks again");
+  assert((await page.getByTestId("gym-hemma").getAttribute("aria-pressed")) === "true", "but is still preselected");
+  assert((await page.getByTestId("gym-stale").innerText()).includes("ATC Nacka"), "stale note names the last gym");
+  await page.screenshot({ path: `${shots}/atc-home.png` });
+
+  // Preview repeats the choice before Start and lists the swaps.
+  await page.getByTestId("start-styrka-1").click();
+  await page.getByTestId("preview-view").waitFor();
+  assert((await page.getByTestId("preview-gym").innerText()) === "Tränar på ATC Nacka", "preview names the gym");
+  const swaps = await page.getByTestId("gym-swaps").innerText();
+  assert(swaps.includes("Benpress → Goblet-böj (reserv: Goblet med hantel)"), "leg press swap: " + swaps);
+  assert(swaps.includes("Latsdrag → Chins (reserv: Enarms hantelrodd)"), "lat swap: " + swaps);
+  assert(!swaps.includes("Hantelpress"), "unchanged lifts are not listed");
+  await page.screenshot({ path: `${shots}/atc-preview.png`, fullPage: true });
+  await page.getByTestId("gym-jobbgym").click();
+  await page.waitForFunction(() => document.querySelector("[data-testid=preview-gym]")?.textContent === "Tränar på Jobbgymmet", null, { timeout: 3000 }).catch(() => {});
+  assert((await page.getByTestId("preview-gym").innerText()) === "Tränar på Jobbgymmet", "preview follows the tap");
+  assert((await page.getByTestId("gym-swaps").count()) === 0, "no swaps at the work gym");
+  await page.getByTestId("gym-hemma").click();
+  await page.waitForFunction(() => document.querySelector("[data-testid=preview-gym]")?.textContent === "Tränar på ATC Nacka", null, { timeout: 3000 });
+  await page.getByTestId("confirm-start").click();
+
+  // Live: goblet is the plan, kettlebell missing -> reserve with its own load.
+  await page.getByTestId("step-view").waitFor();
+  assert((await page.getByTestId("exercise").innerText()) === "Goblet-böj", "ATC variant is the live plan");
+  assert((await page.getByTestId("use-reserve").innerText()) === "Ingen kettlebell? Kör reserv: Goblet med hantel", "reserve button text");
+  await page.getByTestId("use-reserve").click();
+  await page.waitForFunction(() => document.querySelector("[data-testid=exercise]")?.textContent === "Goblet-böj, hantel");
+  assert((await page.getByTestId("undo-reserve").innerText()) === "Tillbaka till Goblet-böj", "back button text");
+  await page.getByTestId("klar").click();
+  assert((await page.getByTestId("actual-weight").inputValue()) === "30", "reserve has its own start load");
+  await page.getByTestId("confirm").click();
+  await page.waitForFunction(() => document.querySelector("[data-testid=exercise]")?.textContent === "Chins", null, { timeout: 8000 });
+  assert((await page.getByTestId("use-reserve").innerText()).startsWith("Ingen chinsstång?"), "chins reserve visible before the set");
+  await page.getByTestId("klar").click();
+  await page.getByTestId("actual-reps").fill("6");
+  await page.getByTestId("confirm").click();
+  await page.waitForFunction(() => document.querySelector("[data-testid=exercise]")?.textContent === "Hantelpress", null, { timeout: 8000 });
+  assert((await page.getByTestId("prescribed").textContent()).includes("Plats: ATC Nacka"), "plan notes name the gym");
+  await page.getByTestId("klar").click();
+  await page.getByTestId("confirm").click();
+  await page.getByTestId("done-view").waitFor({ timeout: 8000 });
+
+  const rows = await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        const request = indexedDB.open("atlas-training-guided");
+        request.onsuccess = () => {
+          const tx = request.result.transaction("events").objectStore("events").getAll();
+          tx.onsuccess = () => resolve(tx.result);
+        };
+      })
+  );
+  const by = Object.fromEntries(rows.filter((r) => r.type === "completion").map((r) => [r.stepId, r]));
+  assert(by.lp.prescribed.location === "hemma" && by.lp.prescribed.exercise === "Goblet-böj, hantel", "reserve logged at ATC");
+  assert(by.lp.prescribed.loadGroup === "Goblet-böj, hantel@hemma", "reserve anchor: " + by.lp.prescribed.loadGroup);
+  assert(by.lat.prescribed.loadGroup === "Chins@hemma" && by.lat.prescribed.location === "hemma", "chins anchor");
+  assert(by.dp.prescribed.loadGroup === "Hantelpress@hemma", "unswapped lift has its own ATC anchor");
+  const marker = rows.find((r) => r.type === "session_completed");
+  assert(marker.gymId === "hemma", "end marker records the gym: " + JSON.stringify(marker.gymId));
   await context.close();
 }

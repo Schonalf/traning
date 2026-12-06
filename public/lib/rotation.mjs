@@ -26,6 +26,7 @@ export function localHistory(sessions = [], events = []) {
       completedAt: marker?.completedAt || session.completedAt || "",
       setCount,
       planDemo: Boolean(session.planDemo),
+      gymId: session.gymId || marker?.gymId || "",
       source: "local",
     });
   }
@@ -42,6 +43,7 @@ export function markerToHistory(marker) {
     completedAt: String(marker.completedAt || ""),
     setCount: Array.isArray(marker.setEventIds) ? marker.setEventIds.length : Number(marker.setCount) || 0,
     planDemo: Boolean(marker.planDemo),
+    gymId: String(marker.gymId || ""),
     source: "github",
   };
 }

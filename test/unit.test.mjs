@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { demoPlan } from "../public/lib/demo-plan.mjs";
 import { advancedAfterRest, buildActual, commitAtomic, completionEvent, createMemoryDb, sessionCompletedEvent, skippedSession } from "../public/lib/engine.mjs";
@@ -362,7 +362,7 @@ test("backup and service worker exclude tokens", () => {
   assert.match(sw, /ALLOW/);
   assert.match(sw, /atlas-static-/);
   assert.match(sw, /startsWith\(CACHE_PREFIX\)/);
-  assert.match(sw, /CACHE_PREFIX\}v14/);
+  assert.match(sw, /CACHE_PREFIX\}v15/);
   assert.match(sw, /cache: "reload"/);
   assert.match(sw, /lib\/gym\.mjs/);
   for (const lib of ["timers", "live", "exercises"]) assert.match(sw, new RegExp(`"lib/${lib}\\.mjs"`));
@@ -1532,4 +1532,115 @@ test("plan schema keeps a validated reserve variant", () => {
   assert.equal("reserve" in checked.plan.sessions[0].steps[1], false);
   plan.sessions[0].steps[0].reserve.load.value = 18;
   assert.equal(validatePlan(plan).ok, false, "reserve load follows its own equipment rules");
+});
+
+// ---- ATC-variant och gymval före passet ----
+import { GYM_OPTIONS, gymChoiceStale, gymSwapSummary, plainName, reserveLabel } from "../public/lib/gym.mjs";
+
+test("gym picker offers jobbgym and ATC Nacka with stable ids", () => {
+  assert.deepEqual(GYM_OPTIONS.map((g) => g.id), ["jobbgym", "hemma"]);
+  assert.equal(GYM_OPTIONS[1].label, "ATC Nacka");
+  assert.equal(GYM_OPTIONS[1].shortLabel, "ATC");
+});
+
+test("a remembered gym choice is only trusted for the same calendar day", () => {
+  const noon = new Date(2026, 11, 7, 12, 0, 0).getTime();
+  assert.equal(gymChoiceStale(null, noon), true, "never chosen");
+  assert.equal(gymChoiceStale(noon - 3 * 3600_000, noon), false, "earlier today");
+  assert.equal(gymChoiceStale(new Date(2026, 11, 6, 23, 59, 0).getTime(), noon), true, "yesterday");
+  assert.equal(gymChoiceStale("x", noon), true);
+});
+
+test("adaptCatalog keeps a reserve, own load group and the gym location", () => {
+  const equipment = {
+    gyms: [{ id: "jobbgym" }, { id: "hemma" }],
+    adaptations: {
+      hemma: {
+        "p-1": {
+          exercise: "Chins",
+          equipment: "bodyweight",
+          load: null,
+          loadGroup: "Chins@hemma",
+          reserve: { group: "atc-pull", exercise: "Enarms hantelrodd, lat-ersättning", label: "Enarms hantelrodd", when: "Ingen chinsstång?", equipment: "dumbbell", load: { unit: "kg", mode: "per_hand", value: 17.5 }, notes: "" },
+        },
+      },
+    },
+  };
+  const raw = { id: "S", location: "jobbgym", steps: [{ id: "p-1", exercise: "Latsdrag", equipment: "lat", location: "jobbgym", load: { unit: "kg", mode: "stack", value: 66 } }, { id: "p-2", exercise: "Hantelpress", equipment: "dumbbell", location: "jobbgym", load: { unit: "kg", mode: "per_hand", value: 30 } }] };
+  const atc = adaptCatalog(raw, "hemma", equipment);
+  assert.equal(atc.location, "hemma");
+  assert.equal(atc.steps[0].exercise, "Chins");
+  assert.equal(atc.steps[0].load, null);
+  assert.equal(atc.steps[0].reserve.group, "atc-pull");
+  assert.equal(atc.steps[0].loadGroup, "Chins@hemma");
+  assert.equal(atc.steps[1].loadGroup, "Hantelpress@hemma", "unswapped lifts get their own per-gym anchor");
+  const work = adaptCatalog(raw, "jobbgym", equipment);
+  assert.equal(work.steps[0].exercise, "Latsdrag");
+  assert.equal(work.steps[1].loadGroup, "Hantelpress@jobbgym");
+  const swaps = gymSwapSummary(raw, atc);
+  assert.deepEqual(swaps, [{ from: "Latsdrag", to: "Chins", reserve: "Enarms hantelrodd" }]);
+  assert.deepEqual(gymSwapSummary(raw, atc, ["p-2"]), [], "only steps in the chosen mode are listed");
+  assert.deepEqual(gymSwapSummary(raw, work), []);
+});
+
+test("reserve labels hide side and interval numbering", () => {
+  assert.equal(plainName("Sittande vadlyft, hantel, ett ben – vänster"), "Sittande vadlyft, hantel, ett ben");
+  assert.equal(plainName("Assault bike – hård intervall 1/4"), "Assault bike");
+  assert.equal(reserveLabel({ exercise: "Assault bike – lugnt mellan intervall 1 och 2" }), "Assault bike");
+  assert.equal(reserveLabel({ exercise: "X", label: "Egen etikett" }), "Egen etikett");
+});
+
+test("plan schema keeps reserve label and when text", () => {
+  const plan = demoPlan();
+  plan.sessions[0].steps[0].reserve = { group: "g", exercise: "Enarms hantelrodd", label: "Hantelrodd", when: "Ingen stång?", equipment: "dumbbell", load: { unit: "kg", mode: "per_hand", value: 10 }, notes: "" };
+  const checked = validatePlan(plan);
+  assert.equal(checked.ok, true);
+  assert.equal(checked.plan.sessions[0].steps[0].reserve.label, "Hantelrodd");
+  assert.equal(checked.plan.sessions[0].steps[0].reserve.when, "Ingen stång?");
+});
+
+test("the end marker records which gym the pass was done at", () => {
+  const session = { id: SID, title: "Styrka 1", catalogId: "S1", planId: "p", sessionType: "strength", gymId: "hemma", skipped: [], mode: "full" };
+  const marker = sessionCompletedEvent({ session, events: [], nowIso: "2026-12-07T12:00:00.000Z", eventId: EID });
+  assert.equal(marker.gymId, "hemma");
+  assert.equal(transportPayload(marker).gymId, "hemma", "gymId travels to the data repo");
+  assert.equal("gymId" in sessionCompletedEvent({ session: { ...session, gymId: undefined }, events: [], nowIso: "2026-12-07T12:00:00.000Z", eventId: EID }), false, "old sessions keep the old marker shape");
+  assert.equal(markerToHistory({ ...marker, setEventIds: [] }).gymId, "hemma");
+  assert.equal(localHistory([{ ...session, phase: "done" }], [marker])[0].gymId, "hemma");
+});
+
+// Own data only: runs when the private data repo sits next to this one (never committed here).
+const dataDir = new URL("../../atlas-training-data/plans/", import.meta.url);
+test("ATC variant of the real plan validates, covers every S pass and K, and keeps anchors apart", { skip: !existsSync(new URL("equipment.json", dataDir)) }, () => {
+  const plan = JSON.parse(readFileSync(new URL("current.json", dataDir), "utf8"));
+  const eq = validateEquipment(JSON.parse(readFileSync(new URL("equipment.json", dataDir), "utf8")));
+  assert.equal(eq.ok, true);
+  for (const gym of ["jobbgym", "hemma"]) {
+    const adapted = adaptPlan(plan, gym, eq.equipment);
+    const checked = validatePlan(adapted);
+    assert.equal(checked.ok, true, `${gym}: ${JSON.stringify(checked.errors || []).slice(0, 300)}`);
+    assert.deepEqual(adapted.sessions.map((s) => s.id), ["S3", "K", "S1", "S2"]);
+    assert.equal(estimatedMinutes(sessionEstimates(adapted.sessions[0]).baseSeconds) <= 36, true);
+  }
+  const atc = adaptPlan(plan, "hemma", eq.equipment);
+  const banned = /^(Benpress|Latsdrag|Kabelflyes|Dips|Assault bike|Sittande vadpress)/;
+  for (const session of atc.sessions) {
+    for (const step of session.steps) {
+      assert.equal(banned.test(step.exercise), false, `${session.id}/${step.id} still uses jobbgym-only equipment: ${step.exercise}`);
+      assert.equal(step.location, "hemma");
+      assert.ok(step.loadGroup.endsWith("@hemma"), `${step.id} anchor ${step.loadGroup}`);
+    }
+  }
+  const anchors = new Set();
+  for (const session of atc.sessions) for (const step of session.steps) if (step.reserve) anchors.add(`${step.reserve.exercise}@hemma`);
+  for (const session of atc.sessions) for (const step of session.steps) assert.equal(anchors.has(step.loadGroup), false, `${step.id}: a reserve anchor must not equal a primary anchor (${step.loadGroup})`);
+  const goblet = atc.sessions.find((s) => s.id === "S1").steps.find((s) => s.id === "s1-legpress-work-1");
+  assert.equal(goblet.load.value, 32, "goblet 32 kg keeps its own start");
+  const chins = atc.sessions.find((s) => s.id === "S2").steps.filter((s) => s.exercise === "Chins");
+  assert.ok(chins.length >= 3 && chins.every((s) => s.reserve && s.reserve.group === "atc-pull"));
+  const k = atc.sessions.find((s) => s.id === "K");
+  assert.ok(k.steps.filter((s) => /^Löpband/.test(s.exercise)).length === 8 && k.steps.filter((s) => s.reserve?.group === "atc-bike").length === 8);
+  const jobbLegPress = adaptPlan(plan, "jobbgym", eq.equipment).sessions.find((s) => s.id === "S1").steps.find((s) => s.id === "s1-legpress-work-1");
+  assert.equal(jobbLegPress.exercise, "Benpress");
+  assert.equal(jobbLegPress.load.value, 100, "benpress progression stays separate");
 });

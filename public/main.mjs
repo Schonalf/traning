@@ -3,7 +3,7 @@ import { loadModeLabel, sideLabel } from "./lib/equipment.mjs";
 import { buildBackup } from "./lib/export.mjs";
 import { COUNTDOWN_MS, advancedAfterRest, buildActual, completionEvent, countdownLeft, newId, sessionCompletedEvent, skippedSession, stepStartTime, timerKind, workSecondsLeft } from "./lib/engine.mjs";
 import { fetchCompletedMarkers, formatPlanFetchError, formatPlanFetchOk, getContentJson, planPath, validateTarget } from "./lib/github.mjs";
-import { DEFAULT_GYM_ID, GYM_OPTIONS, adaptCatalog, adaptPlan, equipmentPath, gymLabel, gymShortLabel, normalizeGymId, validateEquipment } from "./lib/gym.mjs";
+import { DEFAULT_GYM_ID, GYM_OPTIONS, adaptCatalog, adaptPlan, equipmentPath, gymChoiceStale, gymLabel, gymShortLabel, gymSwapSummary, normalizeGymId, plainName, reserveLabel, validateEquipment } from "./lib/gym.mjs";
 import { progressionForSession, rirApplies } from "./lib/progression.mjs";
 import { localHistory, markerToHistory, mergeHistory, orderedSessions, shortDate, suggestNext } from "./lib/rotation.mjs";
 import { elapsedSeconds, formatClock, startRest, tickRest } from "./lib/rest.mjs";
@@ -54,10 +54,11 @@ const state = {
   remote: { markers: {}, fetchedAt: null, targetKey: "" },
   remoteStatus: "idle",
   gym: DEFAULT_GYM_ID,
+  gymChosenAt: null,
   equipment: null,
 };
 
-const APP_VERSION = "2026-11-27-vadmaskin-reserv";
+const APP_VERSION = "2026-12-06-atc-gymval";
 
 /** Exactly one live timer (rest or timed hold) at a time. */
 const timers = createTimerHub();
@@ -174,6 +175,7 @@ async function loadAll() {
   state.signal = normalizeSignal(signalRow?.value);
   const gymRow = (settings || []).find((item) => item.id === "gym");
   state.gym = normalizeGymId(gymRow?.value);
+  state.gymChosenAt = typeof gymRow?.chosenAt === "number" ? gymRow.chosenAt : null;
   const cachedEquipment = (plans || []).find((item) => item.id === "equipment");
   if (cachedEquipment?.equipment) {
     const checkedEq = validateEquipment(cachedEquipment.equipment);
@@ -562,38 +564,44 @@ function gymCatalog(catalog) {
 }
 
 async function setGym(gymId) {
+  if (state.active) return;
   const next = normalizeGymId(gymId);
   state.gym = next;
+  state.gymChosenAt = Date.now();
   try {
-    await withDb(["settings"], "readwrite", async (stores) => stores.settings.put({ id: "gym", value: next }));
+    await withDb(["settings"], "readwrite", async (stores) => stores.settings.put({ id: "gym", value: next, chosenAt: state.gymChosenAt }));
   } catch {
     state.persistError = "Gymvalet sparades inte lokalt, men gäller tills appen stängs.";
   }
   render();
 }
 
+/** Big one-tap picker shown on home and again before Start. Remembers the last choice but asks again each new day. */
 function renderGymToggle() {
   const locked = Boolean(state.active);
+  const stale = !locked && gymChoiceStale(state.gymChosenAt);
   const buttons = GYM_OPTIONS.map((opt) =>
     el("button", {
       type: "button",
-      class: "ghost",
+      class: "ghost gym-choice",
       "data-testid": `gym-${opt.id}`,
       "aria-pressed": state.gym === opt.id ? "true" : "false",
       disabled: locked && state.gym !== opt.id,
-      onclick: () => {
-        if (locked) return;
-        setGym(opt.id);
-      },
-    }, [opt.label])
+      onclick: () => setGym(opt.id),
+    }, [
+      el("strong", { class: "gym-choice-name" }, [opt.label]),
+      el("span", { class: "gym-choice-sub" }, [opt.sub || ""]),
+    ])
   );
   const note = locked
     ? text("p", `Pågående pass är låst till ${gymLabel(state.active.planSnapshot?.location || state.gym)}. Byter du gym gäller det nästa pass.`, { class: "muted", "data-testid": "gym-locked-note" })
-    : text("p", state.equipment
-      ? "Övningarna byts efter vad som finns på valt gym. Vikter ärvs inte mellan varianter."
-      : "Hämta planen för att få rätt övningar per gym.", { class: "muted", "data-testid": "gym-hint" });
-  return el("section", { class: "card gym-toggle-card", "data-testid": "gym-toggle" }, [
-    text("p", "Gym", { class: "gym-heading" }),
+    : stale
+      ? text("p", `Senast valt: ${gymLabel(state.gym)}${state.gymChosenAt ? "" : " (standard)"}. Tryck på gymmet du är på nu.`, { class: "warn", "data-testid": "gym-stale" })
+      : text("p", state.equipment
+        ? `Övningarna följer ${gymLabel(state.gym)}. Vikter ärvs inte mellan gymmen.`
+        : "Hämta planen för att få rätt övningar per gym.", { class: "muted", "data-testid": "gym-hint" });
+  return el("section", { class: "card gym-toggle-card", "data-testid": "gym-toggle", "data-stale": stale ? "true" : "false" }, [
+    text("p", "Var tränar du?", { class: "gym-heading" }),
     el("div", { class: "mode-toggle gym-toggle", role: "group", "aria-label": "Gym" }, buttons),
     note,
   ]);
@@ -797,6 +805,14 @@ function previewNextLine(catalog) {
   return null;
 }
 
+function renderGymSwaps(swaps) {
+  if (!swaps.length) return null;
+  return el("div", { class: "gym-swaps", "data-testid": "gym-swaps" }, [
+    text("p", `Byten på ${gymLabel(state.gym)}`, { class: "gym-swaps-title" }),
+    el("ul", {}, swaps.map((swap) => el("li", {}, [`${swap.from} → ${swap.to}${swap.reserve ? ` (reserv: ${swap.reserve})` : ""}`]))),
+  ]);
+}
+
 function renderPreview() {
   const catalog = gymCatalog(state.preview.catalog);
   const mode = previewMode(state.preview.mode);
@@ -830,6 +846,7 @@ function renderPreview() {
       )
     );
   }
+  const swaps = gymSwapSummary(state.preview.catalog, catalog, selected.steps.map((step) => step.id));
   const canStart = selected.steps.length > 0;
   const startButton = canStart
     ? el("button", { class: "klar", type: "button", "data-testid": "confirm-start", onclick: () => startSession(gymCatalog(state.preview.catalog), { mode }) }, ["Start"])
@@ -841,6 +858,8 @@ function renderPreview() {
     el("section", { class: "card", "data-testid": "preview-view" }, [
       previewNextLine(catalog),
       renderGymToggle(),
+      text("p", `Tränar på ${gymLabel(catalog.location)}`, { class: "gym-banner", "data-testid": "preview-gym" }),
+      renderGymSwaps(swaps),
       text("p", `${gymLabel(catalog.location)} · ${selected.steps.length} steg i valt läge`, { class: "muted", "data-testid": "preview-meta" }),
       text("p", "Inget pass startas förrän du trycker Start.", { class: "muted" }),
       el("div", { class: "mode-toggle", role: "group", "aria-label": "Passläge" }, [
@@ -885,6 +904,7 @@ async function startSession(catalog, { mode = "full" } = {}) {
     planId: state.plan.id,
     planDemo: Boolean(state.plan.demo),
     planSnapshot: structuredClone(prepared.catalog),
+    gymId: normalizeGymId(catalog.location),
     stepIndex: 0,
     phase: "step",
     rest: null,
@@ -928,7 +948,7 @@ function planNotes(step, { withAlternative = true } = {}) {
     rirLine(step),
     step.supersetGroup ? text("p", `Superset${step.supersetOrder ? ` del ${step.supersetOrder}` : ""}. Byt inte station mitt i varvet.`, { "data-testid": "step-superset" }) : null,
     withAlternative && step.alternative ? text("p", `Alternativ: ${step.alternative}`, { "data-testid": "step-alternative" }) : null,
-    text("p", `Plats: ${step.location || "–"}. Vikt: ${weightLine(step)}. ${repsLine(step)}.`, { "data-testid": "prescribed" }),
+    text("p", `Plats: ${step.location ? (normalizeGymId(step.location) === step.location ? gymLabel(step.location) : step.location) : "–"}. Vikt: ${weightLine(step)}. ${repsLine(step)}.`, { "data-testid": "prescribed" }),
   ].filter(Boolean);
   return el("details", { class: "plan-notes", "data-testid": "plan-notes" }, [text("summary", "Planens anteckningar"), ...lines]);
 }
@@ -991,10 +1011,10 @@ async function toggleReserve(fromIndex, toReserve) {
 
 function reserveButton(step, index) {
   if (step?.reserve) {
-    return el("button", { class: "ghost reserve-btn", type: "button", "data-testid": "use-reserve", onclick: () => toggleReserve(index, true) }, [`Upptagen? Kör reserv: ${step.reserve.exercise.replace(/ – (vänster|höger)$/, "")}`]);
+    return el("button", { class: "ghost reserve-btn", type: "button", "data-testid": "use-reserve", onclick: () => toggleReserve(index, true) }, [`${step.reserve.when || "Upptagen?"} Kör reserv: ${reserveLabel(step.reserve)}`]);
   }
   if (step?.reserveOf) {
-    return el("button", { class: "ghost reserve-btn", type: "button", "data-testid": "undo-reserve", onclick: () => toggleReserve(index, false) }, [`Tillbaka till ${step.reserveOf.step.exercise.replace(/ – (vänster|höger)$/, "")}`]);
+    return el("button", { class: "ghost reserve-btn", type: "button", "data-testid": "undo-reserve", onclick: () => toggleReserve(index, false) }, [`Tillbaka till ${plainName(step.reserveOf.step.exercise)}`]);
   }
   return null;
 }
@@ -1024,7 +1044,7 @@ function renderSession() {
   }
   card.append(el("button", { class: "klar live-klar", type: "button", "data-testid": "klar", onclick: () => openDialog() }, ["KLAR"]));
   if (description) card.append(text("p", description, { class: "live-desc", "data-testid": "exercise-description" }));
-  if (step.reserveOf) card.append(text("p", "Reserv – egen vikt, maskinens kilo gäller inte.", { class: "small reserve-note", "data-testid": "reserve-active" }));
+  if (step.reserveOf) card.append(text("p", "Reserv – eget ankare, huvudövningens kilo gäller inte.", { class: "small reserve-note", "data-testid": "reserve-active" }));
   const reserve = reserveButton(step, session.stepIndex);
   if (reserve) card.append(reserve);
   card.append(planNotes(step));
