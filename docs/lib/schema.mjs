@@ -129,6 +129,12 @@ function sanitizeStep(step, index, errors) {
     integer: true,
     allowNull: true,
   });
+  const soloRestSeconds = optionalNumber(step.soloRestSeconds, path + ".soloRestSeconds", errors, {
+    min: 0,
+    max: 900,
+    integer: true,
+    allowNull: true,
+  });
   const notes = step.notes == null ? "" : stringField(step.notes, path + ".notes", errors, { required: false }) || "";
   let description = "";
   if (step.description != null && step.description !== "") {
@@ -195,6 +201,7 @@ function sanitizeStep(step, index, errors) {
     rir,
     durationSeconds,
     restSeconds: restSeconds == null ? 0 : restSeconds,
+    ...(soloRestSeconds != null ? { soloRestSeconds } : {}),
     notes,
     ...(description ? { description } : {}),
     ...(reserve ? { reserve } : {}),

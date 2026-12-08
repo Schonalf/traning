@@ -362,7 +362,7 @@ test("backup and service worker exclude tokens", () => {
   assert.match(sw, /ALLOW/);
   assert.match(sw, /atlas-static-/);
   assert.match(sw, /startsWith\(CACHE_PREFIX\)/);
-  assert.match(sw, /CACHE_PREFIX\}v16/);
+  assert.match(sw, /CACHE_PREFIX\}v17/);
   assert.match(sw, /cache: "reload"/);
   assert.match(sw, /lib\/gym\.mjs/);
   for (const lib of ["timers", "live", "exercises"]) assert.match(sw, new RegExp(`"lib/${lib}\\.mjs"`));
@@ -1649,4 +1649,139 @@ test("ATC variant of the real plan validates, covers every S pass and K, and kee
   const jobbLegPress = adaptPlan(plan, "jobbgym", eq.equipment).sessions.find((s) => s.id === "S1").steps.find((s) => s.id === "s1-legpress-work-1");
   assert.equal(jobbLegPress.exercise, "Benpress");
   assert.equal(jobbLegPress.load.value, 100, "benpress progression stays separate");
+});
+
+// --- Superset order (bug 8 Dec 2026): base/quick must keep the plan's interleaved order ---------------------
+function supersetCatalog() {
+  const s = (id, exercise, extra) => ({ id, exercise, phase: "work", priority: 1, reps: { target: 8 }, restSeconds: 20, supersetGroup: "bank", ...extra });
+  return {
+    id: "S3",
+    title: "S3",
+    steps: [
+      s("press-1", "Lutande hantelpress", { restSeconds: 20, soloRestSeconds: 180, supersetOrder: 1 }),
+      s("row-1", "Enarms hantelrodd", { priority: 2, restSeconds: 150, soloRestSeconds: 120, supersetOrder: 2 }),
+      s("press-2", "Lutande hantelpress", { restSeconds: 20, soloRestSeconds: 90, supersetOrder: 1 }),
+      s("row-2", "Enarms hantelrodd", { priority: 2, restSeconds: 75, supersetOrder: 2 }),
+      { id: "leg-1", exercise: "Benpress", phase: "work", priority: 2, reps: { target: 10 }, restSeconds: 60 },
+      { id: "dips-1", exercise: "Dips", phase: "work", priority: 3, reps: { target: 8 }, restSeconds: 60 },
+    ],
+  };
+}
+
+test("base and full keep the plan's interleaved superset order", () => {
+  const catalog = supersetCatalog();
+  const planned = ["press-1", "row-1", "press-2", "row-2", "leg-1", "dips-1"];
+  assert.deepEqual(selectSessionSteps(catalog, "full").steps.map((step) => step.id), planned);
+  const base = selectSessionSteps(catalog, "base");
+  assert.deepEqual(base.steps.map((step) => step.id), ["press-1", "row-1", "press-2", "row-2", "leg-1"]);
+  assert.deepEqual(base.omittedExercises, ["Dips"]);
+  // partners are both present, so the transition rests and labels are untouched
+  assert.equal(base.steps[0].restSeconds, 20);
+  assert.equal(base.steps[2].restSeconds, 20);
+  assert.equal(base.steps[0].supersetGroup, "bank");
+  // grouping stays a display thing
+  assert.deepEqual(base.groups.map((group) => group.key), ["Lutande hantelpress", "Enarms hantelrodd", "Benpress"]);
+});
+
+test("a dropped superset partner leaves the remaining exercise a stand-alone rest, not the 20 s transition rest", () => {
+  const catalog = supersetCatalog();
+  const quick = selectSessionSteps(catalog, "quick");
+  assert.deepEqual(quick.steps.map((step) => step.id), ["press-1", "press-2"]);
+  assert.equal(quick.steps[0].restSeconds, 180);
+  assert.equal(quick.steps[1].restSeconds, 90);
+  assert.equal(quick.steps[0].supersetGroup, null);
+  assert.equal(quick.steps[0].supersetOrder, null);
+  // the plan itself is not mutated
+  assert.equal(catalog.steps[0].restSeconds, 20);
+  assert.equal(catalog.steps[0].supersetGroup, "bank");
+  // the estimator sees the stand-alone rests
+  assert.equal(estimateSessionSeconds(quick.steps), 2 * (8 * 4 + 15) + 180 + 90);
+});
+
+test("without soloRestSeconds a dropped partner falls back to a safe stand-alone rest, never a shorter one", () => {
+  const catalog = supersetCatalog();
+  for (const step of catalog.steps) delete step.soloRestSeconds;
+  const quick = selectSessionSteps(catalog, "quick");
+  assert.deepEqual(quick.steps.map((step) => step.restSeconds), [90, 90]);
+  catalog.steps[0].restSeconds = 200;
+  assert.equal(selectSessionSteps(catalog, "quick").steps[0].restSeconds, 200);
+  catalog.steps[0].phase = "warmup";
+  catalog.steps[0].restSeconds = 20;
+  assert.equal(selectSessionSteps(catalog, "quick").steps[0].restSeconds, 45);
+});
+
+test("left/right calf alternation (same exercise, shared superset label) is not touched by priority filtering", () => {
+  const calf = (id, name, rest) => ({ id, exercise: name, phase: "work", priority: 1, reps: { target: 12 }, restSeconds: rest, supersetGroup: "vad" });
+  const catalog = {
+    id: "S1",
+    title: "S1",
+    steps: [calf("l1", "Sittande vadpress, ett ben – vänster", 20), calf("r1", "Sittande vadpress, ett ben – höger", 50), calf("l2", "Sittande vadpress, ett ben – vänster", 20), calf("r2", "Sittande vadpress, ett ben – höger", 45), { id: "x", exercise: "Dips", phase: "work", priority: 3, reps: { target: 8 }, restSeconds: 60 }],
+  };
+  for (const mode of ["quick", "base", "full"]) {
+    const picked = selectSessionSteps(catalog, mode).steps.slice(0, 4);
+    assert.deepEqual(picked.map((step) => step.id), ["l1", "r1", "l2", "r2"], mode);
+    assert.deepEqual(picked.map((step) => step.restSeconds), [20, 50, 20, 45], mode);
+  }
+});
+
+test("schema keeps soloRestSeconds and rejects nonsense", () => {
+  const plan = demoPlan();
+  plan.sessions[0].steps[0].soloRestSeconds = 150;
+  const ok = validatePlan(plan);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.plan.sessions[0].steps[0].soloRestSeconds, 150);
+  assert.equal("soloRestSeconds" in ok.plan.sessions[0].steps[1], false);
+  plan.sessions[0].steps[0].soloRestSeconds = -5;
+  assert.equal(validatePlan(plan).ok, false);
+});
+
+test("real plan: base/full follow plan order, supersets interleave, left forearm is normal (non-rehab) training, base ≤ 36 min", { skip: !existsSync(new URL("current.json", dataDir)) }, () => {
+  const plan = JSON.parse(readFileSync(new URL("current.json", dataDir), "utf8"));
+  const checked = validatePlan(plan);
+  assert.equal(checked.ok, true, JSON.stringify(checked.errors || []).slice(0, 300));
+  for (const session of checked.plan.sessions) {
+    const all = session.steps.map((step) => step.id);
+    assert.deepEqual(selectSessionSteps(session, "full").steps.map((step) => step.id), all);
+    const base = selectSessionSteps(session, "base").steps.map((step) => step.id);
+    // order of the base pass is a subsequence of the plan order
+    let cursor = -1;
+    for (const id of base) {
+      const at = all.indexOf(id);
+      assert.ok(at > cursor, `${session.id}: ${id} is out of plan order in base`);
+      cursor = at;
+    }
+    const sec = sessionEstimates(session);
+    if (session.type === "strength") {
+      assert.ok(sec.baseSeconds <= 2160, `${session.id} base ${sec.baseSeconds}s over 36 min`);
+      assert.ok(sec.fullSeconds >= 3000 && sec.fullSeconds <= 3600, `${session.id} full ${sec.fullSeconds}s`);
+    }
+  }
+  const s3 = checked.plan.sessions.find((session) => session.id === "S3");
+  const base3 = selectSessionSteps(s3, "base").steps.map((step) => step.id);
+  const i = (id) => base3.indexOf(id);
+  assert.ok(i("s3-press-work-1") < i("s3-dbrow-work-1") && i("s3-dbrow-work-1") < i("s3-press-work-2") && i("s3-press-work-2") < i("s3-dbrow-work-2"), "press/row alternate in base");
+  assert.equal(selectSessionSteps(s3, "base").steps[i("s3-press-work-1")].restSeconds, 20);
+  assert.ok(i("s3-dbrow-warm-1") < i("s3-press-work-1"), "row warm-up comes before the first press work set");
+  const s2 = checked.plan.sessions.find((session) => session.id === "S2");
+  const full2 = selectSessionSteps(s2, "full").steps.map((step) => step.id);
+  const j = (id) => full2.indexOf(id);
+  assert.ok(j("s2-dbrow-work-1") < j("s2-bss-left-1") && j("s2-bss-right-1") < j("s2-dbrow-work-2") && j("s2-dbrow-work-2") < j("s2-bss-left-2"), "S2 row/bulgarian alternate in full");
+  // Partner dropped (legacy quick): the press keeps a stand-alone rest.
+  const quick3 = selectSessionSteps(s3, "quick").steps;
+  assert.ok(quick3.filter((step) => step.id.startsWith("s3-press-work")).every((step) => step.restSeconds >= 90));
+  for (const sid of ["S1", "S2", "S3"]) {
+    const session = checked.plan.sessions.find((x) => x.id === sid);
+    const pre = sid.toLowerCase();
+    for (const kind of ["flexion", "extension", "rotation"]) {
+      const right = session.steps.find((step) => step.id === `${pre}-elbow-${kind}`);
+      const left = session.steps.find((step) => step.id === `${pre}-forearm-${kind}-left`);
+      assert.ok(right && left, `${sid} ${kind}`);
+      assert.equal(right.priority, 1, "right rehab stays prio 1");
+      assert.equal(right.side, "right");
+      assert.equal(left.side, "left");
+      assert.equal(left.priority, 2, "left forearm is normal training, not prio 1 rehab");
+      assert.ok(left.durationSeconds != null && left.notes.length <= 180);
+      assert.ok(session.steps.indexOf(left) > session.steps.indexOf(right), "left follows the right module");
+    }
+  }
 });

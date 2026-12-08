@@ -25,7 +25,7 @@ const ALLOW = new Set([
 ]);
 
 const CACHE_PREFIX = `atlas-static-${encodeURIComponent(self.registration.scope)}-`;
-const CACHE = `${CACHE_PREFIX}v16`;
+const CACHE = `${CACHE_PREFIX}v17`;
 
 function scopePrefix() {
   const pathname = new URL(self.registration.scope).pathname;

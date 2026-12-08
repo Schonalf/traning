@@ -41,13 +41,56 @@ export function groupSteps(steps) {
   return groups;
 }
 
-function stepsForPriority(groups, include) {
-  const included = [];
+/** Rest used after a superset step whose partner exercise was dropped, when the plan gives no `soloRestSeconds`. */
+const SOLO_REST_DEFAULT = { warmup: 45, work: 90 };
+
+function soloRestFor(step) {
+  const given = Number.isFinite(step?.soloRestSeconds) ? Math.max(0, step.soloRestSeconds) : null;
+  if (given != null) return given;
+  const current = Number.isFinite(step?.restSeconds) ? Math.max(0, step.restSeconds) : 0;
+  return Math.max(current, step?.phase === "warmup" ? SOLO_REST_DEFAULT.warmup : SOLO_REST_DEFAULT.work);
+}
+
+/**
+ * Keep the plan's own step order (interleaved supersets stay interleaved) and only drop the steps whose
+ * exercise group is not wanted in this mode. Grouping by exercise is for display only.
+ *
+ * Rests inside a superset are transition rests (e.g. 20 s from press to row). When the partner exercise
+ * is dropped the remaining step would otherwise be left with that 20 s, so it gets its own stand-alone
+ * rest (`soloRestSeconds` from the plan, else a safe default), and loses its "superset" label.
+ */
+function stepsForPriority(steps, groups, include) {
+  const wanted = new Set();
   const omittedExercises = [];
   for (const group of groups) {
-    if (include(group.priority)) included.push(...group.steps);
+    if (include(group.priority)) for (const step of group.steps) wanted.add(step);
     else omittedExercises.push(group.title);
   }
+  const keyOf = (step) => exerciseKey(step.exercise) || step.exercise || step.id;
+  const droppedFrom = new Set(); // supersetGroup labels that lost at least one step
+  for (const step of steps) {
+    if (step.supersetGroup && !wanted.has(step)) droppedFrom.add(step.supersetGroup);
+  }
+  const included = [];
+  steps.forEach((step, index) => {
+    if (!wanted.has(step)) return;
+    const label = step.supersetGroup;
+    if (!label || !droppedFrom.has(label)) {
+      included.push(step);
+      return;
+    }
+    const next = steps[index + 1];
+    const partnerNext = next && next.supersetGroup === label && keyOf(next) !== keyOf(step);
+    const copy = { ...step };
+    if (partnerNext && !wanted.has(next)) copy.restSeconds = soloRestFor(step);
+    // Once no partner exercise is left in this pass the superset label would only mislead.
+    const partnerLeft = steps.some((other) => wanted.has(other) && other.supersetGroup === label && keyOf(other) !== keyOf(step));
+    if (!partnerLeft) {
+      copy.supersetGroup = null;
+      copy.supersetOrder = null;
+    }
+    included.push(copy);
+  });
   return { included, omittedExercises, groups: groupSteps(included) };
 }
 
@@ -56,11 +99,11 @@ export function selectSessionSteps(catalog, mode = "full") {
   const steps = Array.isArray(catalog?.steps) ? catalog.steps : [];
   const groups = groupSteps(steps);
   if (mode === "quick") {
-    const picked = stepsForPriority(groups, (priority) => priority === 1);
+    const picked = stepsForPriority(steps, groups, (priority) => priority === 1);
     return { mode: "quick", steps: picked.included, omittedExercises: picked.omittedExercises, groups: picked.groups };
   }
   if (mode === "base") {
-    const picked = stepsForPriority(groups, (priority) => priority <= 2);
+    const picked = stepsForPriority(steps, groups, (priority) => priority <= 2);
     return { mode: "base", steps: picked.included, omittedExercises: picked.omittedExercises, groups: picked.groups };
   }
   return { mode: "full", steps: steps.slice(), omittedExercises: [], groups };
